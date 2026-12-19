@@ -1,0 +1,769 @@
+// =====================================================================
+//  Cardputer Tools - M5Stack Cardputer (v1.1 / ADV)
+//  Menu com duas ferramentas DEFENSIVAS, que apenas ESCUTAM o ar:
+//    - Radar WiFi: lista redes, sinal, canal e melhor canal.
+//    - Detector de Deauth: avisa quando ha ataques de desautenticacao.
+//  Nenhuma delas envia pacote, conecta ou interfere em rede nenhuma.
+//
+//  MENU:    ; sobe   . desce   ENTER abre
+//  Dentro de uma ferramenta:  ` (tecla ESC) volta ao menu
+//  Em qualquer tela:  g gira a tela (0..3)
+// =====================================================================
+
+#include <M5Cardputer.h>
+#include <WiFi.h>
+#include "esp_wifi.h"
+#include <vector>
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+
+// ---------------------------------------------------------------------
+// Estado global
+// ---------------------------------------------------------------------
+
+enum Tela { MENU, RADAR, DEAUTH };
+static Tela tela = MENU;
+
+static M5Canvas cv(&M5Cardputer.Display);
+static int rotacao = 0;               // 0 e a orientacao certa no v1.1 do Rodrigo
+static uint32_t mostrarRotAte = 0;
+static uint32_t ultimoDesenho = 0;
+
+// menu
+static int menuSel = 0;
+static float menuPos = 0;             // posicao animada do carrossel
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth"};
+static const int MENU_N = 2;
+
+// ---------------------------------------------------------------------
+// Utilitarios comuns
+// ---------------------------------------------------------------------
+
+uint16_t corSinal(int rssi) {
+  if (rssi >= -55) return TFT_GREEN;
+  if (rssi >= -68) return TFT_GREENYELLOW;
+  if (rssi >= -80) return TFT_ORANGE;
+  return TFT_RED;
+}
+
+int barras(int rssi) {
+  if (rssi >= -55) return 4;
+  if (rssi >= -67) return 3;
+  if (rssi >= -75) return 2;
+  if (rssi >= -85) return 1;
+  return 0;
+}
+
+String cortar(String s, int larguraMax) {
+  if (cv.textWidth(s) <= larguraMax) return s;
+  while (s.length() > 0 && cv.textWidth(s + "..") > larguraMax) s.remove(s.length() - 1);
+  return s + "..";
+}
+
+void desenharBateria() {
+  int bat = M5Cardputer.Power.getBatteryLevel();
+  if (bat < 0) return;
+  cv.drawRect(220, 3, 16, 9, TFT_LIGHTGREY);
+  cv.fillRect(236, 5, 2, 5, TFT_LIGHTGREY);
+  int w = map(constrain(bat, 0, 100), 0, 100, 0, 14);
+  cv.fillRect(221, 4, w, 7, bat > 20 ? TFT_GREEN : TFT_RED);
+}
+
+void mostrarRot() {
+  if (millis() < mostrarRotAte) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.setTextDatum(top_center);
+    cv.drawString("ROT " + String(rotacao), 120, 0);
+    cv.setTextDatum(top_left);
+  }
+}
+
+// =====================================================================
+//  RADAR WIFI (scan ativo)
+// =====================================================================
+
+struct Rede {
+  String ssid;
+  String bssid;
+  int32_t rssi;
+  uint8_t canal;
+  wifi_auth_mode_t seg;
+};
+
+static std::vector<Rede> rdRedes;
+static int rdSel = 0, rdTopo = 0;
+static bool rdEscaneando = false;
+static bool rdAuto = true;
+static bool rdDetalhe = false;
+static uint32_t rdUltimoScan = 0;
+static const uint32_t RD_INTERVALO = 8000;
+
+const char *nomeSeg(wifi_auth_mode_t m) {
+  switch (m) {
+    case WIFI_AUTH_OPEN: return "ABERTA";
+    case WIFI_AUTH_WEP: return "WEP";
+    case WIFI_AUTH_WPA_PSK: return "WPA";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-ENT";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
+    default: return "?";
+  }
+}
+
+void rdIniciarScan() {
+  if (rdEscaneando) return;
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, true);
+  rdEscaneando = true;
+}
+
+void rdColetar() {
+  if (!rdEscaneando) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  rdEscaneando = false;
+  rdUltimoScan = millis();
+  if (n < 0) return;
+
+  rdRedes.clear();
+  for (int i = 0; i < n; i++) {
+    Rede r;
+    r.ssid = WiFi.SSID(i);
+    r.bssid = WiFi.BSSIDstr(i);
+    r.rssi = WiFi.RSSI(i);
+    r.canal = WiFi.channel(i);
+    r.seg = WiFi.encryptionType(i);
+    rdRedes.push_back(r);
+  }
+  WiFi.scanDelete();
+  std::sort(rdRedes.begin(), rdRedes.end(),
+            [](const Rede &a, const Rede &b) { return a.rssi > b.rssi; });
+  if (rdSel >= (int)rdRedes.size()) rdSel = max(0, (int)rdRedes.size() - 1);
+}
+
+int rdMelhorCanal() {
+  int cand[3] = {1, 6, 11}, melhor = 1;
+  float menor = 1e9;
+  for (int c : cand) {
+    float tot = 0;
+    for (auto &r : rdRedes) {
+      int d = abs((int)r.canal - c);
+      if (d <= 4) tot += (r.rssi + 100) * (5 - d) / 5.0f;
+    }
+    if (tot < menor) { menor = tot; melhor = c; }
+  }
+  return melhor;
+}
+
+void rdEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  rdRedes.clear();
+  rdSel = rdTopo = 0;
+  rdDetalhe = false;
+  rdIniciarScan();
+}
+
+void rdTeclado(char c) {
+  switch (c) {
+    case ';': if (rdSel > 0) rdSel--; break;
+    case '.': if (rdSel < (int)rdRedes.size() - 1) rdSel++; break;
+    case 'r': case 'R': rdIniciarScan(); break;
+    case 'a': case 'A': rdAuto = !rdAuto; break;
+  }
+}
+
+void rdDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Radar WiFi", 4, 0);
+  char info[16];
+  snprintf(info, sizeof(info), "%d redes", (int)rdRedes.size());
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString(info, 200, 0);
+  uint16_t cor = rdEscaneando ? ((millis() / 250) % 2 ? TFT_BLUE : 0x1082)
+                              : (rdAuto ? TFT_GREEN : TFT_DARKGREY);
+  cv.fillCircle(210, 7, 4, cor);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (rdDetalhe && !rdRedes.empty()) {
+    const Rede &r = rdRedes[rdSel];
+    int y = 20;
+    cv.setTextColor(TFT_WHITE);
+    cv.drawString(cortar(r.ssid.length() ? r.ssid : "<oculta>", 232), 4, y); y += 18;
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString("MAC:   " + r.bssid, 4, y); y += 16;
+    cv.drawString("Canal: " + String(r.canal), 4, y); y += 16;
+    cv.setTextColor(corSinal(r.rssi));
+    cv.drawString("Sinal: " + String(r.rssi) + " dBm", 4, y); y += 16;
+    cv.setTextColor(r.seg == WIFI_AUTH_OPEN ? TFT_ORANGE : TFT_LIGHTGREY);
+    cv.drawString(String("Seg.:  ") + nomeSeg(r.seg), 4, y);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextDatum(bottom_right);
+    cv.drawString("ENTER volta", 236, 134);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  if (rdRedes.empty()) {
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(middle_center);
+    cv.drawString(rdEscaneando ? "Escaneando..." : "Nenhuma rede. [r]", 120, 75);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  const int LINHAS = 7, ALT = 16;
+  if (rdSel < rdTopo) rdTopo = rdSel;
+  if (rdSel >= rdTopo + LINHAS) rdTopo = rdSel - LINHAS + 1;
+  for (int i = 0; i < LINHAS; i++) {
+    int idx = rdTopo + i;
+    if (idx >= (int)rdRedes.size()) break;
+    const Rede &r = rdRedes[idx];
+    int y = 16 + i * ALT;
+    if (idx == rdSel) cv.fillRect(0, y, 236, ALT, 0x2945);
+    int nb = barras(r.rssi);
+    uint16_t cb = corSinal(r.rssi);
+    for (int b = 0; b < 4; b++) {
+      int h = 3 + b * 3, bx = 3 + b * 4, by = y + 14 - h;
+      if (b < nb) cv.fillRect(bx, by, 3, h, cb);
+      else cv.drawRect(bx, by, 3, h, TFT_DARKGREY);
+    }
+    cv.setTextColor(r.seg == WIFI_AUTH_OPEN ? TFT_ORANGE : TFT_WHITE);
+    cv.drawString(cortar(r.ssid.length() ? r.ssid : "<oculta>", 135), 24, y);
+    char b[12];
+    snprintf(b, sizeof(b), "c%d", r.canal);
+    cv.setTextColor(TFT_CYAN);
+    cv.drawString(b, 164, y);
+    cv.setTextColor(corSinal(r.rssi));
+    cv.setTextDatum(top_right);
+    cv.drawString(String(r.rssi), 232, y);
+    cv.setTextDatum(top_left);
+  }
+  cv.pushSprite(0, 0);
+}
+
+void rdLoop() {
+  rdColetar();
+  if (rdAuto && !rdEscaneando && millis() - rdUltimoScan > RD_INTERVALO) rdIniciarScan();
+}
+
+// =====================================================================
+//  DETECTOR DE DEAUTH (modo promiscuo)
+// =====================================================================
+
+struct DeauthEvt {
+  uint8_t ap[6];
+  uint8_t alvo[6];
+  uint8_t canal;
+  int8_t rssi;
+  bool disassoc;
+};
+static const int RING = 96;
+static volatile DeauthEvt ring[RING];
+static volatile uint16_t ringHead = 0, ringTail = 0;
+
+// beacons -> nomes de rede (BSSID/SSID)
+struct InfoAP { uint8_t bssid[6]; char ssid[33]; };
+static const int IRING = 64;
+static volatile InfoAP iring[IRING];
+static volatile uint16_t iHead = 0, iTail = 0;
+
+static volatile uint32_t totalDeauth = 0, totalDisassoc = 0;
+static volatile uint32_t porCanal[14] = {0};
+static volatile uint8_t canalAtual = 1;
+
+static void sniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
+  if (type != WIFI_PKT_MGMT) return;
+  auto *pkt = (wifi_promiscuous_pkt_t *)buf;
+  const uint8_t *pl = pkt->payload;
+  uint16_t len = pkt->rx_ctrl.sig_len;
+
+  uint8_t fc = pl[0];
+  if ((fc & 0x0C) != 0) return;              // 0 = management
+  uint8_t sub = (fc & 0xF0) >> 4;
+
+  if (sub == 12 || sub == 10) {              // deauth / disassoc
+    bool dis = (sub == 10);
+    if (dis) totalDisassoc++; else totalDeauth++;
+    uint8_t ch = canalAtual;
+    if (ch >= 1 && ch <= 13) porCanal[ch]++;
+    uint16_t h = ringHead, nx = (h + 1) % RING;
+    if (nx == ringTail) return;
+    DeauthEvt &e = (DeauthEvt &)ring[h];
+    memcpy(e.alvo, pl + 4, 6);
+    memcpy(e.ap, pl + 10, 6);
+    e.canal = ch;
+    e.rssi = pkt->rx_ctrl.rssi;
+    e.disassoc = dis;
+    ringHead = nx;
+    return;
+  }
+
+  if (sub == 8 || sub == 5) {                // beacon / probe response
+    if (len > 38 && pl[36] == 0) {           // tag 0 = SSID
+      uint8_t sl = pl[37];
+      if (sl >= 1 && sl <= 32 && 38 + sl <= len) {
+        uint16_t h = iHead, nx = (h + 1) % IRING;
+        if (nx == iTail) return;
+        InfoAP &e = (InfoAP &)iring[h];
+        memcpy(e.bssid, pl + 10, 6);
+        memcpy(e.ssid, pl + 38, sl);
+        e.ssid[sl] = 0;
+        iHead = nx;
+      }
+    }
+  }
+}
+
+struct Alvo {
+  uint8_t ap[6];
+  uint32_t qtd;
+  uint8_t canal;
+  int8_t rssi;
+  bool disassoc;
+};
+static std::vector<Alvo> alvos;
+
+struct RedeNome { uint8_t bssid[6]; String ssid; };
+static std::vector<RedeNome> nomes;
+
+enum DxVista { CANAIS, LISTA };
+static DxVista dxVista = CANAIS;
+static bool dxTravado = false, dxSom = true;
+static int dxSel = 0;
+static uint32_t dxHop = 0, dxAtaque = 0, dxBeep = 0;
+static uint32_t dxTSeg = 0, dxUltTotal = 0, dxTaxa = 0;
+static const uint32_t HOP_MS = 300, JANELA = 4000;
+
+String macStr(const uint8_t *m) {
+  char b[18];
+  snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return String(b);
+}
+
+String nomeDe(const uint8_t *bssid) {
+  for (auto &r : nomes) if (memcmp(r.bssid, bssid, 6) == 0) return r.ssid;
+  return "";
+}
+
+void dxMudarCanal(int ch) {
+  if (ch < 1) ch = 13;
+  if (ch > 13) ch = 1;
+  canalAtual = ch;
+  esp_wifi_set_channel(canalAtual, WIFI_SECOND_CHAN_NONE);
+}
+
+void dxEntrar() {
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_MODE_STA);
+  WiFi.disconnect();
+  delay(60);
+  alvos.clear();
+  nomes.clear();
+  totalDeauth = totalDisassoc = 0;
+  for (int i = 0; i < 14; i++) porCanal[i] = 0;
+  ringTail = ringHead;
+  iTail = iHead;
+  dxSel = 0;
+  dxAtaque = 0;
+  dxUltTotal = 0;
+  dxTaxa = 0;
+  dxTSeg = millis();
+
+  esp_wifi_set_promiscuous(false);
+  wifi_promiscuous_filter_t filt;
+  filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
+  esp_wifi_set_promiscuous_filter(&filt);
+  esp_wifi_set_promiscuous_rx_cb(&sniffer);
+  esp_wifi_set_promiscuous(true);
+  dxMudarCanal(1);
+}
+
+void dxSair() {
+  esp_wifi_set_promiscuous(false);
+}
+
+void dxProcessarInfos() {
+  while (iTail != iHead) {
+    InfoAP in = (InfoAP &)iring[iTail];
+    iTail = (iTail + 1) % IRING;
+    bool existe = false;
+    for (auto &r : nomes) if (memcmp(r.bssid, in.bssid, 6) == 0) { existe = true; break; }
+    if (!existe && nomes.size() < 80) {
+      RedeNome r;
+      memcpy(r.bssid, in.bssid, 6);
+      r.ssid = String(in.ssid);
+      nomes.push_back(r);
+    }
+  }
+}
+
+void dxProcessarEventos() {
+  bool novo = false;
+  while (ringTail != ringHead) {
+    DeauthEvt e = (DeauthEvt &)ring[ringTail];
+    ringTail = (ringTail + 1) % RING;
+    int idx = -1;
+    for (size_t i = 0; i < alvos.size(); i++)
+      if (memcmp(alvos[i].ap, e.ap, 6) == 0) { idx = i; break; }
+    if (idx < 0) {
+      if (alvos.size() >= 40) continue;
+      Alvo a;
+      memcpy(a.ap, e.ap, 6);
+      a.qtd = 0;
+      alvos.push_back(a);
+      idx = alvos.size() - 1;
+    }
+    alvos[idx].qtd++;
+    alvos[idx].canal = e.canal;
+    alvos[idx].rssi = e.rssi;
+    alvos[idx].disassoc = e.disassoc;
+    novo = true;
+    dxAtaque = millis();
+  }
+  if (novo) {
+    std::sort(alvos.begin(), alvos.end(),
+              [](const Alvo &a, const Alvo &b) { return a.qtd > b.qtd; });
+    if (dxSom && millis() - dxBeep > 1000) {   // no maximo 1 bip por segundo
+      M5Cardputer.Speaker.tone(2600, 70);
+      dxBeep = millis();
+    }
+  }
+}
+
+void dxTeclado(char c) {
+  switch (c) {
+    case '\t': dxVista = (dxVista == CANAIS) ? LISTA : CANAIS; break;  // caso tab venha como char
+    case ' ': dxTravado = !dxTravado; break;
+    case ';':
+      if (dxTravado) dxMudarCanal(canalAtual + 1);
+      else if (dxVista == LISTA && dxSel > 0) dxSel--;
+      break;
+    case '.':
+      if (dxTravado) dxMudarCanal(canalAtual - 1);
+      else if (dxVista == LISTA && dxSel < (int)alvos.size() - 1) dxSel++;
+      break;
+    case 'r': case 'R':
+      alvos.clear();
+      totalDeauth = totalDisassoc = 0;
+      for (int i = 0; i < 14; i++) porCanal[i] = 0;
+      ringTail = ringHead;
+      dxSel = 0;
+      dxAtaque = 0;
+      dxUltTotal = 0;
+      dxTaxa = 0;
+      break;
+    case 's': case 'S': dxSom = !dxSom; break;
+  }
+}
+
+void dxDesenharCanais() {
+  const int x0 = 10, larg = 17, base = 128, topo = 52;
+  uint32_t maxv = 1;
+  for (int ch = 1; ch <= 13; ch++) if (porCanal[ch] > maxv) maxv = porCanal[ch];
+  for (int ch = 1; ch <= 13; ch++) {
+    int x = x0 + (ch - 1) * larg;
+    uint32_t v = porCanal[ch];
+    if (v > 0) {
+      int h = map((long)v, 0, (long)maxv, 4, base - topo);
+      cv.fillRect(x + 2, base - h, larg - 4, h, v > maxv / 2 ? TFT_RED : TFT_ORANGE);
+      cv.setTextFont(0);                       // fonte pequena nos rotulos, sem colar
+      cv.setTextColor(TFT_WHITE);
+      cv.setTextDatum(bottom_center);
+      cv.drawString(String((unsigned long)v), x + larg / 2, base - h - 1);
+      cv.setFont(&fonts::Font2);
+    }
+    cv.setTextFont(0);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(top_center);
+    cv.drawString(String(ch), x + larg / 2, base + 2);
+    cv.setFont(&fonts::Font2);
+  }
+  cv.drawFastHLine(x0, base, 13 * larg, TFT_DARKGREY);
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(top_left);
+  cv.drawString("deauth por canal  (TAB: alvos)", 8, 48);
+}
+
+void dxDesenharLista() {
+  if (alvos.empty()) {
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Nenhum ataque ainda  (TAB: canais)", 120, 90);
+    cv.setTextDatum(top_left);
+    return;
+  }
+  const int LINHAS = 5, y0 = 48;
+  if (dxSel >= (int)alvos.size()) dxSel = alvos.size() - 1;
+  if (dxSel < 0) dxSel = 0;
+  int topo = dxSel - LINHAS + 1;
+  if (topo < 0) topo = 0;
+  for (int i = 0; i < LINHAS; i++) {
+    int idx = topo + i;
+    if (idx >= (int)alvos.size()) break;
+    const Alvo &a = alvos[idx];
+    int y = y0 + i * 17;
+    if (idx == dxSel) cv.fillRect(0, y, 240, 17, 0x2945);
+    String nome = nomeDe(a.ap);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(top_left);
+    cv.drawString(cortar(nome.length() ? nome : macStr(a.ap), 140), 4, y);
+    char d[20];
+    snprintf(d, sizeof(d), "c%d x%lu", a.canal, (unsigned long)a.qtd);
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString(d, 150, y);
+    cv.setTextColor(corSinal(a.rssi));
+    cv.setTextDatum(top_right);
+    cv.drawString(String(a.rssi), 236, y);
+    cv.setTextDatum(top_left);
+  }
+}
+
+void dxDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  // cabecalho
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Detector Deauth", 4, 0);
+  char info[16];
+  if (dxTravado) snprintf(info, sizeof(info), "FIXO c%d", canalAtual);
+  else snprintf(info, sizeof(info), "varre c%d", canalAtual);
+  cv.setTextColor(dxTravado ? TFT_YELLOW : TFT_LIGHTGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString(info, 196, 0);
+  uint16_t cor = dxTravado ? TFT_YELLOW : ((millis() / 200) % 2 ? TFT_BLUE : 0x1082);
+  cv.fillCircle(206, 7, 3, cor);
+  cv.setTextColor(dxSom ? TFT_GREEN : TFT_DARKGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString("s", 215, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  // faixa de status
+  bool alerta = (millis() - dxAtaque < JANELA) && (totalDeauth + totalDisassoc > 0);
+  int y = 18;
+  if (alerta) {
+    bool pisca = (millis() / 300) % 2;
+    cv.fillRect(0, y, 240, 28, pisca ? 0x8000 : 0x4000);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(top_left);
+    cv.drawString("! ATAQUE DETECTADO", 6, y + 2);
+  } else {
+    cv.fillRect(0, y, 240, 28, 0x0200);
+    cv.setTextColor(TFT_GREEN);
+    cv.setTextDatum(top_left);
+    cv.drawString("Monitorando...", 6, y + 2);
+  }
+  char taxa[12];
+  snprintf(taxa, sizeof(taxa), "%lu/s", (unsigned long)dxTaxa);
+  cv.setTextColor(dxTaxa > 0 ? TFT_YELLOW : TFT_LIGHTGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString(taxa, 236, y + 2);
+  char tot[24];
+  snprintf(tot, sizeof(tot), "D:%lu  Dis:%lu",
+           (unsigned long)totalDeauth, (unsigned long)totalDisassoc);
+  cv.setTextFont(0);
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.drawString(tot, 236, y + 19);
+  cv.setFont(&fonts::Font2);
+  cv.setTextDatum(top_left);
+
+  if (dxVista == CANAIS) dxDesenharCanais();
+  else dxDesenharLista();
+  cv.pushSprite(0, 0);
+}
+
+void dxLoop() {
+  dxProcessarInfos();
+  dxProcessarEventos();
+  if (!dxTravado && millis() - dxHop > HOP_MS) {
+    dxMudarCanal(canalAtual % 13 + 1);
+    dxHop = millis();
+  }
+  if (millis() - dxTSeg >= 1000) {
+    uint32_t t = totalDeauth + totalDisassoc;
+    dxTaxa = t - dxUltTotal;
+    dxUltTotal = t;
+    dxTSeg = millis();
+  }
+}
+
+// =====================================================================
+//  MENU
+// =====================================================================
+
+// icone do Radar: circulos concentricos + linha de varredura + blip
+void iconeRadar(int cx, int cy, float esc, uint16_t cor, uint16_t corBlip) {
+  int r = (int)(24 * esc);
+  if (r < 3) r = 3;
+  cv.drawCircle(cx, cy, r, cor);
+  cv.drawCircle(cx, cy, (int)(r * 0.66f), cor);
+  cv.drawCircle(cx, cy, (int)(r * 0.33f), cor);
+  float ang = -0.6f;
+  cv.drawLine(cx, cy, cx + (int)(r * cosf(ang)), cy + (int)(r * sinf(ang)), cor);
+  cv.fillCircle(cx + (int)(r * 0.5f), cy - (int)(r * 0.38f), max(1, (int)(2.5f * esc)), corBlip);
+}
+
+// icone do Detector: triangulo de alerta com "!"
+void iconeDeauth(int cx, int cy, float esc, uint16_t cor) {
+  int r = (int)(24 * esc);
+  if (r < 3) r = 3;
+  int ty = cy - (int)(r * 0.85f);
+  int by = cy + (int)(r * 0.70f);
+  cv.fillTriangle(cx, ty, cx - r, by, cx + r, by, cor);
+  int exH = (int)(r * 0.50f);
+  int exTop = ty + (int)(r * 0.48f);
+  int exW = max(2, (int)(3 * esc));
+  cv.fillRect(cx - exW / 2, exTop, exW, exH, TFT_BLACK);
+  cv.fillCircle(cx, exTop + exH + (int)(3 * esc), max(1, (int)(2 * esc)), TFT_BLACK);
+}
+
+void menuDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Cardputer Tools", 4, 0);
+  desenharBateria();
+  mostrarRot();
+
+  // desliza suave em direcao ao item selecionado
+  menuPos += (menuSel - menuPos) * 0.28f;
+  if (fabsf(menuSel - menuPos) < 0.01f) menuPos = menuSel;
+
+  const int cyc = 58;          // centro vertical dos icones
+  const int espaco = 120;      // distancia entre os itens
+  for (int i = 0; i < MENU_N; i++) {
+    float dist = fabsf(i - menuPos);
+    float esc = 1.0f - constrain(dist, 0.0f, 1.0f) * 0.45f;   // cresce ao chegar no centro
+    int cx = 120 + (int)((i - menuPos) * espaco);
+    if (cx < -30 || cx > 270) continue;
+    bool aceso = dist < 0.5f;
+    if (i == 0)
+      iconeRadar(cx, cyc, esc, aceso ? TFT_CYAN : 0x4208, aceso ? TFT_GREEN : 0x4208);
+    else
+      iconeDeauth(cx, cyc, esc, aceso ? TFT_ORANGE : 0x4208);
+  }
+
+  // setas laterais
+  cv.setTextColor(TFT_LIGHTGREY);
+  if (menuSel > 0) { cv.setTextDatum(middle_left); cv.drawString("<", 4, cyc); }
+  if (menuSel < MENU_N - 1) { cv.setTextDatum(middle_right); cv.drawString(">", 236, cyc); }
+
+  // nome do item central
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_center);
+  cv.drawString(menuItens[menuSel], 120, 100);
+
+  // bolinhas indicadoras
+  float x0 = 120 - (MENU_N - 1) * 6.0f;
+  for (int i = 0; i < MENU_N; i++)
+    cv.fillCircle((int)(x0 + i * 12), 116, 2, i == menuSel ? TFT_WHITE : TFT_DARKGREY);
+
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(bottom_center);
+  cv.drawString("<  >  mover     ENTER  abrir", 120, 133);
+  cv.setTextDatum(top_left);
+  cv.pushSprite(0, 0);
+}
+
+void menuTeclado(char c) {
+  // carrossel horizontal: seta esquerda (,) e direita (/)
+  if (c == ',' || c == ';') { if (menuSel > 0) menuSel--; }
+  else if (c == '/' || c == '.') { if (menuSel < MENU_N - 1) menuSel++; }
+}
+
+void abrir(int item) {
+  if (item == 0) { tela = RADAR; rdEntrar(); }
+  else { tela = DEAUTH; dxEntrar(); }
+}
+
+void voltarMenu() {
+  if (tela == DEAUTH) dxSair();
+  tela = MENU;
+}
+
+// =====================================================================
+//  TECLADO GERAL + SETUP/LOOP
+// =====================================================================
+
+void tratarTeclado() {
+  if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
+  auto st = M5Cardputer.Keyboard.keysState();
+
+  // TAB: troca a vista do detector
+  if (st.tab && tela == DEAUTH) { dxVista = (dxVista == CANAIS) ? LISTA : CANAIS; return; }
+
+  // ENTER
+  if (st.enter) {
+    if (tela == MENU) abrir(menuSel);
+    else if (tela == RADAR) {
+      if (!rdRedes.empty()) rdDetalhe = !rdDetalhe;
+    }
+    return;
+  }
+
+  for (char c : st.word) {
+    // g gira a tela em qualquer lugar
+    if (c == 'g' || c == 'G') {
+      rotacao = (rotacao + 1) % 4;
+      M5Cardputer.Display.setRotation(rotacao);
+      M5Cardputer.Display.fillScreen(TFT_BLACK);
+      mostrarRotAte = millis() + 3000;
+      continue;
+    }
+    // ` (tecla ESC) volta ao menu
+    if (c == '`') {
+      if (tela != MENU) voltarMenu();
+      continue;
+    }
+    if (tela == MENU) menuTeclado(c);
+    else if (tela == RADAR) rdTeclado(c);
+    else if (tela == DEAUTH) dxTeclado(c);
+  }
+}
+
+void setup() {
+  auto cfg = M5.config();
+  M5Cardputer.begin(cfg, true);
+  M5Cardputer.Display.setRotation(rotacao);
+  M5Cardputer.Display.setBrightness(100);
+  M5Cardputer.Speaker.setVolume(140);
+
+  cv.setColorDepth(16);
+  cv.createSprite(240, 135);
+  cv.setFont(&fonts::Font2);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(100);
+}
+
+void loop() {
+  M5Cardputer.update();
+  tratarTeclado();
+
+  if (tela == RADAR) rdLoop();
+  else if (tela == DEAUTH) dxLoop();
+
+  if (millis() - ultimoDesenho > 60) {
+    ultimoDesenho = millis();
+    if (tela == MENU) menuDesenhar();
+    else if (tela == RADAR) rdDesenhar();
+    else dxDesenhar();
+  }
+}
