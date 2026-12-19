@@ -22,7 +22,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -33,8 +33,8 @@ static uint32_t ultimoDesenho = 0;
 // menu
 static int menuSel = 0;
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth"};
-static const int MENU_N = 2;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin"};
+static const int MENU_N = 3;
 
 // ---------------------------------------------------------------------
 // Utilitarios comuns
@@ -603,6 +603,184 @@ void dxLoop() {
 }
 
 // =====================================================================
+//  DETECTOR DE EVIL TWIN (scan ativo, agrupa redes por nome)
+// =====================================================================
+
+static std::vector<Rede> etRedes;
+static bool etEscaneando = false;
+static uint32_t etUltimoScan = 0;
+static int etSel = 0, etTopo = 0;
+static bool etDetalhe = false;
+static const uint32_t ET_INTERVALO = 6000;
+
+struct Suspeito {
+  String ssid;
+  int qtd;
+  bool segDif;              // seguranca diferente entre os MACs = forte indicio
+  std::vector<int> membros; // indices em etRedes
+};
+static std::vector<Suspeito> etSusp;
+
+void etIniciarScan() {
+  if (etEscaneando) return;
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, false);
+  etEscaneando = true;
+}
+
+void etRecomputar() {
+  etSusp.clear();
+  std::vector<bool> usado(etRedes.size(), false);
+  for (size_t i = 0; i < etRedes.size(); i++) {
+    if (usado[i] || etRedes[i].ssid.length() == 0) continue;
+    Suspeito s;
+    s.ssid = etRedes[i].ssid;
+    s.membros.push_back(i);
+    usado[i] = true;
+    for (size_t j = i + 1; j < etRedes.size(); j++)
+      if (!usado[j] && etRedes[j].ssid == s.ssid) { s.membros.push_back(j); usado[j] = true; }
+    if (s.membros.size() >= 2) {
+      s.qtd = s.membros.size();
+      s.segDif = false;
+      wifi_auth_mode_t seg0 = etRedes[s.membros[0]].seg;
+      for (int m : s.membros) if (etRedes[m].seg != seg0) s.segDif = true;
+      etSusp.push_back(s);
+    }
+  }
+  std::sort(etSusp.begin(), etSusp.end(), [](const Suspeito &a, const Suspeito &b) {
+    if (a.segDif != b.segDif) return a.segDif;
+    return a.qtd > b.qtd;
+  });
+}
+
+void etColetar() {
+  if (!etEscaneando) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  etEscaneando = false;
+  etUltimoScan = millis();
+  if (n < 0) return;
+  etRedes.clear();
+  for (int i = 0; i < n; i++) {
+    Rede r;
+    r.ssid = WiFi.SSID(i);
+    r.bssid = WiFi.BSSIDstr(i);
+    r.rssi = WiFi.RSSI(i);
+    r.canal = WiFi.channel(i);
+    r.seg = WiFi.encryptionType(i);
+    etRedes.push_back(r);
+  }
+  WiFi.scanDelete();
+  etRecomputar();
+  if (etSel >= (int)etSusp.size()) etSel = max(0, (int)etSusp.size() - 1);
+  if (etDetalhe && etSusp.empty()) etDetalhe = false;
+}
+
+void etEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  etRedes.clear();
+  etSusp.clear();
+  etSel = etTopo = 0;
+  etDetalhe = false;
+  etIniciarScan();
+}
+
+void etTeclado(char c) {
+  switch (c) {
+    case ';': if (etSel > 0) etSel--; break;
+    case '.': if (etSel < (int)etSusp.size() - 1) etSel++; break;
+    case 'r': case 'R': etIniciarScan(); break;
+  }
+}
+
+void etDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Evil Twin", 4, 0);
+  uint16_t cor = etEscaneando ? ((millis() / 250) % 2 ? TFT_BLUE : 0x1082) : TFT_GREEN;
+  cv.fillCircle(210, 7, 4, cor);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (etDetalhe && !etSusp.empty()) {
+    const Suspeito &s = etSusp[etSel];
+    cv.setTextColor(s.segDif ? TFT_RED : TFT_YELLOW);
+    cv.drawString(cortar(s.ssid, 232), 4, 20);
+    int y = 40;
+    for (int k = 0; k < (int)s.membros.size() && k < 5; k++) {
+      const Rede &r = etRedes[s.membros[k]];
+      cv.setTextColor(r.seg == WIFI_AUTH_OPEN ? TFT_ORANGE : TFT_WHITE);
+      cv.setTextDatum(top_left);
+      cv.drawString(r.bssid, 4, y);
+      cv.setTextFont(0);
+      char d[18];
+      snprintf(d, sizeof(d), "c%d %s", r.canal, nomeSeg(r.seg));
+      cv.drawString(d, 148, y + 2);
+      cv.setFont(&fonts::Font2);
+      cv.setTextColor(corSinal(r.rssi));
+      cv.setTextDatum(top_right);
+      cv.drawString(String(r.rssi), 236, y);
+      cv.setTextDatum(top_left);
+      y += 17;
+    }
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextDatum(bottom_right);
+    cv.drawString("ENTER volta", 236, 134);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  if (etSusp.empty()) {
+    cv.setTextDatum(middle_center);
+    cv.setTextColor(etEscaneando ? TFT_LIGHTGREY : TFT_GREEN);
+    cv.drawString(etEscaneando ? "Escaneando..." : "Nenhum nome duplicado", 120, 72);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  cv.setTextFont(0);
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(top_left);
+  cv.drawString("mesmo nome, +1 MAC   (ENTER detalha)", 4, 17);
+  cv.setFont(&fonts::Font2);
+
+  const int LINHAS = 5, ALT = 18, y0 = 30;
+  if (etSel < etTopo) etTopo = etSel;
+  if (etSel >= etTopo + LINHAS) etTopo = etSel - LINHAS + 1;
+  for (int i = 0; i < LINHAS; i++) {
+    int idx = etTopo + i;
+    if (idx >= (int)etSusp.size()) break;
+    const Suspeito &s = etSusp[idx];
+    int y = y0 + i * ALT;
+    if (idx == etSel) cv.fillRect(0, y, 240, ALT, 0x2945);
+    uint16_t cr = s.segDif ? TFT_RED : TFT_YELLOW;
+    cv.fillCircle(8, y + 9, 3, cr);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(top_left);
+    cv.drawString(cortar(s.ssid, 150), 18, y);
+    char d[16];
+    snprintf(d, sizeof(d), "%d APs", s.qtd);
+    cv.setTextColor(cr);
+    cv.setTextDatum(top_right);
+    cv.drawString(d, 236, y);
+    cv.setTextDatum(top_left);
+  }
+  cv.pushSprite(0, 0);
+}
+
+void etLoop() {
+  etColetar();
+  if (!etEscaneando && millis() - etUltimoScan > ET_INTERVALO) etIniciarScan();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -632,6 +810,15 @@ void iconeDeauth(int cx, int cy, float esc, uint16_t cor) {
   cv.fillCircle(cx, exTop + exH + (int)(3 * esc), max(1, (int)(2 * esc)), TFT_BLACK);
 }
 
+// icone do Evil Twin: dois cartoes sobrepostos (clone/gemeo)
+void iconeEvilTwin(int cx, int cy, float esc, uint16_t cor) {
+  int w = (int)(20 * esc), h = (int)(26 * esc);
+  int off = (int)(6 * esc);
+  int rr = max(1, (int)(3 * esc));
+  cv.drawRoundRect(cx - w / 2 + off, cy - h / 2 - off, w, h, rr, cor);
+  cv.fillRoundRect(cx - w / 2 - off, cy - h / 2 + off, w, h, rr, cor);
+}
+
 void menuDesenhar() {
   cv.fillSprite(TFT_BLACK);
   cv.fillRect(0, 0, 240, 16, 0x1082);
@@ -655,8 +842,10 @@ void menuDesenhar() {
     bool aceso = dist < 0.5f;
     if (i == 0)
       iconeRadar(cx, cyc, esc, aceso ? TFT_CYAN : 0x4208, aceso ? TFT_GREEN : 0x4208);
-    else
+    else if (i == 1)
       iconeDeauth(cx, cyc, esc, aceso ? TFT_ORANGE : 0x4208);
+    else
+      iconeEvilTwin(cx, cyc, esc, aceso ? TFT_MAGENTA : 0x4208);
   }
 
   // setas laterais
@@ -689,7 +878,8 @@ void menuTeclado(char c) {
 
 void abrir(int item) {
   if (item == 0) { tela = RADAR; rdEntrar(); }
-  else { tela = DEAUTH; dxEntrar(); }
+  else if (item == 1) { tela = DEAUTH; dxEntrar(); }
+  else { tela = ETWIN; etEntrar(); }
 }
 
 void voltarMenu() {
@@ -714,6 +904,9 @@ void tratarTeclado() {
     else if (tela == RADAR) {
       if (!rdRedes.empty()) rdDetalhe = !rdDetalhe;
     }
+    else if (tela == ETWIN) {
+      if (!etSusp.empty()) etDetalhe = !etDetalhe;
+    }
     return;
   }
 
@@ -734,6 +927,7 @@ void tratarTeclado() {
     if (tela == MENU) menuTeclado(c);
     else if (tela == RADAR) rdTeclado(c);
     else if (tela == DEAUTH) dxTeclado(c);
+    else if (tela == ETWIN) etTeclado(c);
   }
 }
 
@@ -759,11 +953,13 @@ void loop() {
 
   if (tela == RADAR) rdLoop();
   else if (tela == DEAUTH) dxLoop();
+  else if (tela == ETWIN) etLoop();
 
   if (millis() - ultimoDesenho > 60) {
     ultimoDesenho = millis();
     if (tela == MENU) menuDesenhar();
     else if (tela == RADAR) rdDesenhar();
-    else dxDesenhar();
+    else if (tela == DEAUTH) dxDesenhar();
+    else etDesenhar();
   }
 }
