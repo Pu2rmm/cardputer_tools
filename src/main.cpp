@@ -13,6 +13,7 @@
 #include <M5Cardputer.h>
 #include <WiFi.h>
 #include "esp_wifi.h"
+#include <NimBLEDevice.h>
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -22,7 +23,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -33,8 +34,8 @@ static uint32_t ultimoDesenho = 0;
 // menu
 static int menuSel = 0;
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin"};
-static const int MENU_N = 3;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE"};
+static const int MENU_N = 4;
 
 // ---------------------------------------------------------------------
 // Utilitarios comuns
@@ -781,6 +782,233 @@ void etLoop() {
 }
 
 // =====================================================================
+//  ANTI-TRACKER BLE (escuta Bluetooth, acha AirTag / Tile / SmartTag)
+// =====================================================================
+
+enum TrackTipo { T_AIRTAG, T_TILE, T_SMARTTAG };
+
+struct BtSight { uint8_t addr[6]; int8_t rssi; uint8_t tipo; };
+static const int BRING = 64;
+static volatile BtSight bring[BRING];
+static volatile uint16_t bHead = 0, bTail = 0;
+
+struct Tracker {
+  uint8_t addr[6];
+  uint8_t tipo;
+  int8_t rssi;
+  uint32_t primeiraVez;
+  uint32_t ultimaVez;
+};
+static std::vector<Tracker> btTrackers;
+static NimBLEScan *btScan = nullptr;
+static bool btLigado = false;
+static bool btSom = true;
+static int btSel = 0;
+static uint32_t btBeep = 0, btAlerta = 0;
+static const uint32_t PERSIST_MS = 90000;   // visto por mais que isso = suspeito de seguir
+static const uint32_t SOME_MS = 30000;      // some da lista se nao for visto por isso
+
+const char *nomeTipo(uint8_t t) {
+  switch (t) {
+    case T_AIRTAG: return "AirTag/FindMy";
+    case T_TILE: return "Tile";
+    case T_SMARTTAG: return "SmartTag";
+    default: return "BLE";
+  }
+}
+
+String macBLE(const uint8_t *m) {
+  char b[18];
+  snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", m[5], m[4], m[3], m[2], m[1], m[0]);
+  return String(b);
+}
+
+class BtCB : public NimBLEAdvertisedDeviceCallbacks {
+  void onResult(NimBLEAdvertisedDevice *dev) override {
+    int tipo = -1;
+    if (dev->haveManufacturerData()) {
+      std::string md = dev->getManufacturerData();
+      if (md.size() >= 3 && (uint8_t)md[0] == 0x4C && (uint8_t)md[1] == 0x00 &&
+          (uint8_t)md[2] == 0x12)
+        tipo = T_AIRTAG;                               // Apple Find My
+    }
+    if (tipo < 0 && dev->haveServiceUUID()) {
+      for (int i = 0; i < dev->getServiceUUIDCount(); i++) {
+        std::string u = dev->getServiceUUID(i).toString();
+        if (u.find("feed") != std::string::npos || u.find("feec") != std::string::npos) tipo = T_TILE;
+        else if (u.find("fd5a") != std::string::npos || u.find("fd59") != std::string::npos) tipo = T_SMARTTAG;
+      }
+    }
+    if (tipo < 0) return;                              // so guarda trackers
+
+    uint16_t h = bHead, nx = (h + 1) % BRING;
+    if (nx == bTail) return;
+    BtSight &s = (BtSight &)bring[h];
+    memcpy(s.addr, dev->getAddress().getNative(), 6);
+    s.rssi = dev->getRSSI();
+    s.tipo = tipo;
+    bHead = nx;
+  }
+};
+static BtCB btCb;
+
+void btEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);               // libera RAM para o Bluetooth
+  delay(60);
+  btTrackers.clear();
+  bTail = bHead;
+  btSel = 0;
+  btAlerta = 0;
+  NimBLEDevice::init("");
+  btScan = NimBLEDevice::getScan();
+  btScan->setAdvertisedDeviceCallbacks(&btCb, true);
+  btScan->setActiveScan(false);      // passivo: so escuta
+  btScan->setInterval(160);
+  btScan->setWindow(100);
+  btScan->start(0, nullptr, false);  // continuo
+  btLigado = true;
+}
+
+void btSair() {
+  if (!btLigado) return;
+  if (btScan) btScan->stop();
+  NimBLEDevice::deinit(true);
+  btScan = nullptr;
+  btLigado = false;
+  delay(60);
+  WiFi.mode(WIFI_STA);               // devolve o WiFi para as outras ferramentas
+  WiFi.disconnect();
+}
+
+void btProcessar() {
+  while (bTail != bHead) {
+    BtSight s = (BtSight &)bring[bTail];
+    bTail = (bTail + 1) % BRING;
+    int idx = -1;
+    for (size_t i = 0; i < btTrackers.size(); i++)
+      if (memcmp(btTrackers[i].addr, s.addr, 6) == 0) { idx = i; break; }
+    if (idx < 0) {
+      if (btTrackers.size() >= 30) continue;
+      Tracker t;
+      memcpy(t.addr, s.addr, 6);
+      t.tipo = s.tipo;
+      t.primeiraVez = millis();
+      btTrackers.push_back(t);
+      idx = btTrackers.size() - 1;
+    }
+    btTrackers[idx].rssi = s.rssi;
+    btTrackers[idx].ultimaVez = millis();
+    btTrackers[idx].tipo = s.tipo;
+  }
+  uint32_t agora = millis();
+  for (int i = (int)btTrackers.size() - 1; i >= 0; i--)
+    if (agora - btTrackers[i].ultimaVez > SOME_MS) btTrackers.erase(btTrackers.begin() + i);
+  bool persist = false;
+  for (auto &t : btTrackers)
+    if (agora - t.primeiraVez > PERSIST_MS) persist = true;
+  if (persist) {
+    btAlerta = agora;
+    if (btSom && agora - btBeep > 3000) { M5Cardputer.Speaker.tone(2200, 90); btBeep = agora; }
+  }
+}
+
+void btTeclado(char c) {
+  switch (c) {
+    case ';': if (btSel > 0) btSel--; break;
+    case '.': if (btSel < (int)btTrackers.size() - 1) btSel++; break;
+    case 'r': case 'R': btTrackers.clear(); bTail = bHead; btSel = 0; btAlerta = 0; break;
+    case 's': case 'S': btSom = !btSom; break;
+  }
+}
+
+void btDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Anti-Tracker", 4, 0);
+  cv.fillCircle(210, 7, 4, (millis() / 300) % 2 ? TFT_BLUE : 0x1082);
+  cv.setTextColor(btSom ? TFT_GREEN : TFT_DARKGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString("s", 198, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  bool alerta = (millis() - btAlerta < 4000) && !btTrackers.empty();
+  int y = 18;
+  if (alerta) {
+    bool p = (millis() / 300) % 2;
+    cv.fillRect(0, y, 240, 24, p ? 0x8000 : 0x4000);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    cv.drawString("! TRACKER SEGUINDO?", 6, y + 12);
+  } else {
+    cv.fillRect(0, y, 240, 24, 0x0200);
+    cv.setTextColor(TFT_GREEN);
+    cv.setTextDatum(middle_left);
+    cv.drawString("Vigiando BLE...", 6, y + 12);
+  }
+  char c[16];
+  snprintf(c, sizeof(c), "%d tags", (int)btTrackers.size());
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_right);
+  cv.drawString(c, 236, y + 12);
+  cv.setTextDatum(top_left);
+
+  if (btTrackers.empty()) {
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Nenhum tracker por perto", 120, 86);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  const int LINHAS = 4, ALT = 20, y0 = 46;
+  if (btSel >= (int)btTrackers.size()) btSel = btTrackers.size() - 1;
+  if (btSel < 0) btSel = 0;
+  int topo = btSel - LINHAS + 1;
+  if (topo < 0) topo = 0;
+  uint32_t agora = millis();
+  for (int i = 0; i < LINHAS; i++) {
+    int idx = topo + i;
+    if (idx >= (int)btTrackers.size()) break;
+    const Tracker &t = btTrackers[idx];
+    int yy = y0 + i * ALT;
+    if (idx == btSel) cv.fillRect(0, yy, 240, ALT, 0x2945);
+    bool susp = (agora - t.primeiraVez) > PERSIST_MS;
+    uint32_t dur = (agora - t.primeiraVez) / 1000;
+
+    cv.setTextColor(susp ? TFT_RED : TFT_WHITE);
+    cv.setTextDatum(top_left);
+    cv.drawString(nomeTipo(t.tipo), 4, yy);
+    cv.setTextFont(0);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString(macBLE(t.addr), 4, yy + 11);
+    cv.setFont(&fonts::Font2);
+
+    char d[12];
+    snprintf(d, sizeof(d), "%lus", (unsigned long)dur);
+    cv.setTextColor(susp ? TFT_RED : TFT_ORANGE);
+    cv.setTextDatum(top_right);
+    cv.drawString(d, 236, yy);
+    cv.setTextFont(0);
+    cv.setTextColor(corSinal(t.rssi));
+    cv.drawString(String(t.rssi) + " dBm", 236, yy + 12);
+    cv.setFont(&fonts::Font2);
+    cv.setTextDatum(top_left);
+  }
+  cv.pushSprite(0, 0);
+}
+
+void btLoop() {
+  btProcessar();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -819,6 +1047,18 @@ void iconeEvilTwin(int cx, int cy, float esc, uint16_t cor) {
   cv.fillRoundRect(cx - w / 2 - off, cy - h / 2 + off, w, h, rr, cor);
 }
 
+// icone do Anti-Tracker: mira / crosshair
+void iconeTracker(int cx, int cy, float esc, uint16_t cor) {
+  int r = (int)(22 * esc);
+  if (r < 3) r = 3;
+  cv.drawCircle(cx, cy, r, cor);
+  cv.drawCircle(cx, cy, (int)(r * 0.5f), cor);
+  int ext = r + (int)(4 * esc);
+  cv.drawFastHLine(cx - ext, cy, 2 * ext, cor);
+  cv.drawFastVLine(cx, cy - ext, 2 * ext, cor);
+  cv.fillCircle(cx, cy, max(1, (int)(2.5f * esc)), cor);
+}
+
 void menuDesenhar() {
   cv.fillSprite(TFT_BLACK);
   cv.fillRect(0, 0, 240, 16, 0x1082);
@@ -844,8 +1084,10 @@ void menuDesenhar() {
       iconeRadar(cx, cyc, esc, aceso ? TFT_CYAN : 0x4208, aceso ? TFT_GREEN : 0x4208);
     else if (i == 1)
       iconeDeauth(cx, cyc, esc, aceso ? TFT_ORANGE : 0x4208);
-    else
+    else if (i == 2)
       iconeEvilTwin(cx, cyc, esc, aceso ? TFT_MAGENTA : 0x4208);
+    else
+      iconeTracker(cx, cyc, esc, aceso ? TFT_YELLOW : 0x4208);
   }
 
   // setas laterais
@@ -879,11 +1121,13 @@ void menuTeclado(char c) {
 void abrir(int item) {
   if (item == 0) { tela = RADAR; rdEntrar(); }
   else if (item == 1) { tela = DEAUTH; dxEntrar(); }
-  else { tela = ETWIN; etEntrar(); }
+  else if (item == 2) { tela = ETWIN; etEntrar(); }
+  else { tela = BTRACK; btEntrar(); }
 }
 
 void voltarMenu() {
   if (tela == DEAUTH) dxSair();
+  else if (tela == BTRACK) btSair();
   tela = MENU;
 }
 
@@ -928,6 +1172,7 @@ void tratarTeclado() {
     else if (tela == RADAR) rdTeclado(c);
     else if (tela == DEAUTH) dxTeclado(c);
     else if (tela == ETWIN) etTeclado(c);
+    else if (tela == BTRACK) btTeclado(c);
   }
 }
 
@@ -954,12 +1199,14 @@ void loop() {
   if (tela == RADAR) rdLoop();
   else if (tela == DEAUTH) dxLoop();
   else if (tela == ETWIN) etLoop();
+  else if (tela == BTRACK) btLoop();
 
   if (millis() - ultimoDesenho > 60) {
     ultimoDesenho = millis();
     if (tela == MENU) menuDesenhar();
     else if (tela == RADAR) rdDesenhar();
     else if (tela == DEAUTH) dxDesenhar();
-    else etDesenhar();
+    else if (tela == ETWIN) etDesenhar();
+    else btDesenhar();
   }
 }
