@@ -34,6 +34,12 @@ static int rotacao = 0;               // 0 e a orientacao certa no v1.1 do Rodri
 static uint32_t mostrarRotAte = 0;
 static uint32_t ultimoDesenho = 0;
 
+// cores do tema do menu: caixa areia clara, borda mostarda, icone marrom
+static const uint16_t COR_AREIA = 0xEF39;
+static const uint16_t COR_MOSTARDA = 0xCD04;
+static const uint16_t COR_ICONE = 0x49C2;
+static const uint16_t COR_ICONE_FRACO = 0x9C4B;
+
 // menu
 static int menuSel = 0;
 static float menuPos = 0;             // posicao animada do carrossel
@@ -1458,24 +1464,36 @@ void menuDesenhar() {
   menuPos += (menuSel - menuPos) * 0.28f;
   if (fabsf(menuSel - menuPos) < 0.01f) menuPos = menuSel;
 
-  const int cyc = 58;          // centro vertical dos icones
+  const int cyc = 56;          // centro vertical dos icones
   const int espaco = 120;      // distancia entre os itens
-  for (int i = 0; i < MENU_N; i++) {
-    float dist = fabsf(i - menuPos);
-    float esc = 1.0f - constrain(dist, 0.0f, 1.0f) * 0.45f;   // cresce ao chegar no centro
-    int cx = 120 + (int)((i - menuPos) * espaco);
-    if (cx < -30 || cx > 270) continue;
-    bool aceso = dist < 0.5f;
-    if (i == 0)
-      iconeRadar(cx, cyc, esc, aceso ? TFT_CYAN : 0x4208, aceso ? TFT_GREEN : 0x4208);
-    else if (i == 1)
-      iconeDeauth(cx, cyc, esc, aceso ? TFT_ORANGE : 0x4208);
-    else if (i == 2)
-      iconeEvilTwin(cx, cyc, esc, aceso ? TFT_MAGENTA : 0x4208);
-    else if (i == 3)
-      iconeTracker(cx, cyc, esc, aceso ? TFT_YELLOW : 0x4208);
-    else
-      iconeSentinela(cx, cyc, esc, aceso ? TFT_GREEN : 0x4208);
+  int central = constrain((int)roundf(menuPos), 0, MENU_N - 1);
+
+  // desenha os laterais primeiro e o selecionado por cima
+  for (int ordem = 0; ordem < 2; ordem++) {
+    for (int i = 0; i < MENU_N; i++) {
+      bool aceso = (i == central);
+      if ((ordem == 0 && aceso) || (ordem == 1 && !aceso)) continue;
+
+      float dist = fabsf(i - menuPos);
+      float esc = 1.0f - constrain(dist, 0.0f, 1.0f) * 0.42f;   // cresce no centro
+      int cx = 120 + (int)((i - menuPos) * espaco);
+      if (cx < -40 || cx > 280) continue;
+
+      int boxR = (int)(30 * esc);
+      int rr = max(2, (int)(9 * esc));
+      cv.fillRoundRect(cx - boxR, cyc - boxR, 2 * boxR, 2 * boxR, rr, COR_AREIA);
+      cv.drawRoundRect(cx - boxR, cyc - boxR, 2 * boxR, 2 * boxR, rr, COR_MOSTARDA);
+      if (aceso)   // borda dupla reforca o selecionado
+        cv.drawRoundRect(cx - boxR + 1, cyc - boxR + 1, 2 * boxR - 2, 2 * boxR - 2, rr, COR_MOSTARDA);
+
+      uint16_t ci = aceso ? COR_ICONE : COR_ICONE_FRACO;
+      float ei = esc * 0.76f;   // icone um pouco menor que a caixa
+      if (i == 0) iconeRadar(cx, cyc, ei, ci, aceso ? 0xA000 : ci);
+      else if (i == 1) iconeDeauth(cx, cyc, ei, ci);
+      else if (i == 2) iconeEvilTwin(cx, cyc, ei, ci);
+      else if (i == 3) iconeTracker(cx, cyc, ei, ci);
+      else iconeSentinela(cx, cyc, ei, ci);
+    }
   }
 
   // setas laterais
