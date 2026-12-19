@@ -14,6 +14,9 @@
 #include <WiFi.h>
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
+#include "lwip/etharp.h"
+#include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -23,7 +26,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -34,8 +37,8 @@ static uint32_t ultimoDesenho = 0;
 // menu
 static int menuSel = 0;
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE"};
-static const int MENU_N = 4;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede"};
+static const int MENU_N = 5;
 
 // ---------------------------------------------------------------------
 // Utilitarios comuns
@@ -1009,6 +1012,377 @@ void btLoop() {
 }
 
 // =====================================================================
+//  SENTINELA DA REDE (conecta no WiFi e avisa aparelho novo)
+// =====================================================================
+
+enum SnEstado { SN_ESCOLHER, SN_SENHA, SN_CONECTANDO, SN_MONITOR, SN_ERRO };
+static SnEstado snEstado = SN_ESCOLHER;
+
+static std::vector<Rede> snRedes;
+static bool snEscaneando = false;
+static uint32_t snUltScan = 0;
+static int snSel = 0, snTopo = 0;
+
+static String snSsid, snPass;
+static uint32_t snConIni = 0;
+
+struct Disp {
+  uint8_t mac[6];
+  IPAddress ip;
+  uint32_t visto;
+  bool novo;
+};
+static std::vector<Disp> snDisp;
+static int snMsel = 0, snMtopo = 0;
+static bool snBaseline = false;
+static int snIdx = 1;
+static uint8_t snB0, snB1, snB2, snMeu;
+static IPAddress snGw;
+static bool snEnviando = true;
+static uint32_t snEspAte = 0;
+static bool snPausado = false;
+static uint32_t snProxCiclo = 0;
+static bool snSom = true;
+static uint32_t snBeep = 0, snAlerta = 0;
+
+static struct netif *snStaNetif() {
+  esp_netif_t *e = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (!e) return nullptr;
+  return (struct netif *)esp_netif_get_netif_impl(e);
+}
+
+void snIniciarScanRedes() {
+  if (snEscaneando) return;
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, false);
+  snEscaneando = true;
+}
+
+void snColetarRedes() {
+  if (!snEscaneando) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  snEscaneando = false;
+  snUltScan = millis();
+  if (n < 0) return;
+  snRedes.clear();
+  for (int i = 0; i < n; i++) {
+    Rede r;
+    r.ssid = WiFi.SSID(i);
+    r.bssid = WiFi.BSSIDstr(i);
+    r.rssi = WiFi.RSSI(i);
+    r.canal = WiFi.channel(i);
+    r.seg = WiFi.encryptionType(i);
+    if (r.ssid.length()) snRedes.push_back(r);
+  }
+  WiFi.scanDelete();
+  std::sort(snRedes.begin(), snRedes.end(),
+            [](const Rede &a, const Rede &b) { return a.rssi > b.rssi; });
+  if (snSel >= (int)snRedes.size()) snSel = max(0, (int)snRedes.size() - 1);
+}
+
+void snIniciarConexao() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(snSsid.c_str(), snPass.c_str());
+  snConIni = millis();
+  snEstado = SN_CONECTANDO;
+}
+
+void snPrepararMonitor() {
+  IPAddress ip = WiFi.localIP();
+  snB0 = ip[0]; snB1 = ip[1]; snB2 = ip[2]; snMeu = ip[3];
+  snGw = WiFi.gatewayIP();
+  snDisp.clear();
+  snMsel = snMtopo = 0;
+  snBaseline = false;
+  snIdx = 1;
+  snEnviando = true;
+  snPausado = false;
+  snAlerta = 0;
+}
+
+void snRegistrar(ip4_addr_t *ipp, struct eth_addr *eth) {
+  uint8_t mac[6];
+  memcpy(mac, eth->addr, 6);
+  bool zero = true;
+  for (int i = 0; i < 6; i++) if (mac[i]) zero = false;
+  if (zero) return;
+  IPAddress ip(ip4_addr1(ipp), ip4_addr2(ipp), ip4_addr3(ipp), ip4_addr4(ipp));
+  for (auto &d : snDisp)
+    if (memcmp(d.mac, mac, 6) == 0) { d.visto = millis(); d.ip = ip; return; }
+  if (snDisp.size() >= 40) return;
+  Disp d;
+  memcpy(d.mac, mac, 6);
+  d.ip = ip;
+  d.visto = millis();
+  d.novo = snBaseline;                // so marca "novo" depois da 1a varredura
+  snDisp.push_back(d);
+  if (snBaseline) {
+    snAlerta = millis();
+    if (snSom && millis() - snBeep > 2000) { M5Cardputer.Speaker.tone(2400, 90); snBeep = millis(); }
+  }
+}
+
+void snSweep() {
+  struct netif *nif = snStaNetif();
+  if (!nif) return;
+
+  if (snPausado) {
+    if (millis() >= snProxCiclo) { snPausado = false; snIdx = 1; snEnviando = true; }
+    return;
+  }
+
+  if (snEnviando) {
+    for (int k = 0; k < 8 && snIdx <= 254; k++, snIdx++) {
+      if (snIdx == snMeu) continue;
+      ip4_addr_t t;
+      IP4_ADDR(&t, snB0, snB1, snB2, snIdx);
+      etharp_request(nif, &t);
+    }
+    snEnviando = false;
+    snEspAte = millis() + 250;
+    return;
+  }
+
+  if (millis() < snEspAte) return;
+  // le a tabela ARP
+  for (int i = 0; i < 10; i++) {
+    ip4_addr_t *ipp;
+    struct netif *n;
+    struct eth_addr *eth;
+    if (etharp_get_entry(i, &ipp, &n, &eth)) snRegistrar(ipp, eth);
+  }
+  if (snIdx > 254) {
+    snBaseline = true;
+    snPausado = true;
+    snProxCiclo = millis() + 8000;    // espera antes de varrer de novo
+  } else {
+    snEnviando = true;
+  }
+}
+
+void snEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  snEstado = SN_ESCOLHER;
+  snRedes.clear();
+  snDisp.clear();
+  snSel = snTopo = 0;
+  snSsid = snPass = "";
+  snIniciarScanRedes();
+}
+
+void snSair() {
+  WiFi.disconnect();
+}
+
+void snChar(char c) {
+  if (c >= 32 && c < 127 && snPass.length() < 63) snPass += c;
+}
+void snDel() {
+  if (snPass.length()) snPass.remove(snPass.length() - 1);
+}
+void snEnter() {
+  if (snEstado == SN_ESCOLHER) {
+    if (!snRedes.empty()) { snSsid = snRedes[snSel].ssid; snPass = ""; snEstado = SN_SENHA; }
+  } else if (snEstado == SN_SENHA) {
+    snIniciarConexao();
+  } else if (snEstado == SN_ERRO) {
+    snEstado = SN_ESCOLHER;
+    snIniciarScanRedes();
+  }
+}
+void snTeclado(char c) {
+  if (snEstado == SN_ESCOLHER) {
+    if (c == ';' && snSel > 0) snSel--;
+    else if (c == '.' && snSel < (int)snRedes.size() - 1) snSel++;
+    else if (c == 'r' || c == 'R') snIniciarScanRedes();
+  } else if (snEstado == SN_MONITOR) {
+    if (c == ';' && snMsel > 0) snMsel--;
+    else if (c == '.' && snMsel < (int)snDisp.size() - 1) snMsel++;
+    else if (c == 's' || c == 'S') snSom = !snSom;
+    else if (c == 'r' || c == 'R') { snDisp.clear(); snBaseline = false; snIdx = 1; snEnviando = true; snPausado = false; }
+  }
+}
+
+void snLoop() {
+  if (snEstado == SN_ESCOLHER) snColetarRedes();
+  else if (snEstado == SN_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) { snPrepararMonitor(); snEstado = SN_MONITOR; }
+    else if (millis() - snConIni > 15000) snEstado = SN_ERRO;
+  } else if (snEstado == SN_MONITOR) snSweep();
+}
+
+void snCabecalho() {
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Sentinela", 4, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+}
+
+void snDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+
+  if (snEstado == SN_ESCOLHER) {
+    snCabecalho();
+    uint16_t cor = snEscaneando ? ((millis() / 250) % 2 ? TFT_BLUE : 0x1082) : TFT_GREEN;
+    cv.fillCircle(210, 7, 4, cor);
+    cv.setTextFont(0);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("escolha sua rede  (ENTER)", 4, 17);
+    cv.setFont(&fonts::Font2);
+    if (snRedes.empty()) {
+      cv.setTextColor(TFT_LIGHTGREY);
+      cv.setTextDatum(middle_center);
+      cv.drawString(snEscaneando ? "Escaneando..." : "Nenhuma rede [r]", 120, 80);
+      cv.setTextDatum(top_left);
+      cv.pushSprite(0, 0);
+      return;
+    }
+    const int LINHAS = 5, ALT = 18, y0 = 30;
+    if (snSel < snTopo) snTopo = snSel;
+    if (snSel >= snTopo + LINHAS) snTopo = snSel - LINHAS + 1;
+    for (int i = 0; i < LINHAS; i++) {
+      int idx = snTopo + i;
+      if (idx >= (int)snRedes.size()) break;
+      const Rede &r = snRedes[idx];
+      int y = y0 + i * ALT;
+      if (idx == snSel) cv.fillRect(0, y, 240, ALT, 0x2945);
+      cv.setTextColor(r.seg == WIFI_AUTH_OPEN ? TFT_ORANGE : TFT_WHITE);
+      cv.setTextDatum(top_left);
+      cv.drawString(cortar(r.ssid, 180), 6, y);
+      cv.setTextColor(corSinal(r.rssi));
+      cv.setTextDatum(top_right);
+      cv.drawString(String(r.rssi), 236, y);
+      cv.setTextDatum(top_left);
+    }
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  if (snEstado == SN_SENHA) {
+    snCabecalho();
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString("Rede:", 4, 24);
+    cv.setTextColor(TFT_WHITE);
+    cv.drawString(cortar(snSsid, 190), 48, 24);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString("Senha:", 4, 52);
+    cv.drawRect(4, 70, 232, 22, TFT_DARKGREY);
+    cv.setTextColor(TFT_GREEN);
+    String vis = snPass;
+    if ((millis() / 500) % 2) vis += "_";
+    cv.setTextDatum(middle_left);
+    cv.drawString(cortar(vis, 224), 10, 81);
+    cv.setTextDatum(top_left);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextFont(0);
+    cv.drawString("ENTER conecta   DEL apaga   ` cancela", 4, 100);
+    cv.setFont(&fonts::Font2);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  if (snEstado == SN_CONECTANDO) {
+    snCabecalho();
+    cv.setTextColor(TFT_YELLOW);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Conectando...", 120, 70);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString(cortar(snSsid, 220), 120, 92);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  if (snEstado == SN_ERRO) {
+    snCabecalho();
+    cv.setTextColor(TFT_RED);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Falha ao conectar", 120, 66);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString("Senha errada? ENTER tenta outra", 120, 88);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  // SN_MONITOR
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Sentinela", 4, 0);
+  cv.setTextColor(snSom ? TFT_GREEN : TFT_DARKGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString("s", 196, 0);
+  uint16_t cor = snPausado ? TFT_GREEN : ((millis() / 250) % 2 ? TFT_BLUE : 0x1082);
+  cv.fillCircle(207, 7, 4, cor);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  bool alerta = (millis() - snAlerta < 5000) && snBaseline;
+  int y = 18;
+  if (alerta) {
+    bool p = (millis() / 300) % 2;
+    cv.fillRect(0, y, 240, 22, p ? 0x8000 : 0x4000);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    cv.drawString("! APARELHO NOVO", 6, y + 11);
+  } else {
+    cv.fillRect(0, y, 240, 22, 0x0200);
+    cv.setTextColor(snBaseline ? TFT_GREEN : TFT_YELLOW);
+    cv.setTextDatum(middle_left);
+    cv.drawString(snBaseline ? "Vigiando a rede" : "Mapeando...", 6, y + 11);
+  }
+  char c[14];
+  snprintf(c, sizeof(c), "%d apar", (int)snDisp.size());
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_right);
+  cv.drawString(c, 236, y + 11);
+  cv.setTextDatum(top_left);
+
+  if (snDisp.empty()) {
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Procurando aparelhos...", 120, 88);
+    cv.setTextDatum(top_left);
+    cv.pushSprite(0, 0);
+    return;
+  }
+
+  const int LINHAS = 4, ALT = 20, y0 = 44;
+  if (snMsel >= (int)snDisp.size()) snMsel = snDisp.size() - 1;
+  if (snMsel < 0) snMsel = 0;
+  if (snMsel < snMtopo) snMtopo = snMsel;
+  if (snMsel >= snMtopo + LINHAS) snMtopo = snMsel - LINHAS + 1;
+  for (int i = 0; i < LINHAS; i++) {
+    int idx = snMtopo + i;
+    if (idx >= (int)snDisp.size()) break;
+    const Disp &d = snDisp[idx];
+    int yy = y0 + i * ALT;
+    if (idx == snMsel) cv.fillRect(0, yy, 240, ALT, 0x2945);
+    bool ehGw = (d.ip == snGw);
+    cv.setTextColor(d.novo ? TFT_RED : (ehGw ? TFT_CYAN : TFT_WHITE));
+    cv.setTextDatum(top_left);
+    cv.drawString(d.ip.toString() + (ehGw ? " (roteador)" : (d.novo ? " NOVO" : "")), 4, yy);
+    cv.setTextFont(0);
+    cv.setTextColor(TFT_DARKGREY);
+    char m[20];
+    snprintf(m, sizeof(m), "%02X:%02X:%02X:%02X:%02X:%02X",
+             d.mac[0], d.mac[1], d.mac[2], d.mac[3], d.mac[4], d.mac[5]);
+    cv.drawString(m, 4, yy + 11);
+    cv.setFont(&fonts::Font2);
+  }
+  cv.pushSprite(0, 0);
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -1059,6 +1433,18 @@ void iconeTracker(int cx, int cy, float esc, uint16_t cor) {
   cv.fillCircle(cx, cy, max(1, (int)(2.5f * esc)), cor);
 }
 
+// icone do Sentinela: casa com um ponto (rede de casa vigiada)
+void iconeSentinela(int cx, int cy, float esc, uint16_t cor) {
+  int r = (int)(22 * esc);
+  if (r < 3) r = 3;
+  int teto = cy - r;
+  int base = cy - (int)(r * 0.1f);
+  cv.fillTriangle(cx, teto, cx - r, base, cx + r, base, cor);
+  int bw = (int)(r * 1.3f), bh = (int)(r * 0.95f);
+  cv.drawRect(cx - bw / 2, base, bw, bh, cor);
+  cv.fillCircle(cx, base + bh / 2, max(1, (int)(3 * esc)), cor);
+}
+
 void menuDesenhar() {
   cv.fillSprite(TFT_BLACK);
   cv.fillRect(0, 0, 240, 16, 0x1082);
@@ -1086,8 +1472,10 @@ void menuDesenhar() {
       iconeDeauth(cx, cyc, esc, aceso ? TFT_ORANGE : 0x4208);
     else if (i == 2)
       iconeEvilTwin(cx, cyc, esc, aceso ? TFT_MAGENTA : 0x4208);
-    else
+    else if (i == 3)
       iconeTracker(cx, cyc, esc, aceso ? TFT_YELLOW : 0x4208);
+    else
+      iconeSentinela(cx, cyc, esc, aceso ? TFT_GREEN : 0x4208);
   }
 
   // setas laterais
@@ -1122,12 +1510,14 @@ void abrir(int item) {
   if (item == 0) { tela = RADAR; rdEntrar(); }
   else if (item == 1) { tela = DEAUTH; dxEntrar(); }
   else if (item == 2) { tela = ETWIN; etEntrar(); }
-  else { tela = BTRACK; btEntrar(); }
+  else if (item == 3) { tela = BTRACK; btEntrar(); }
+  else { tela = SENT; snEntrar(); }
 }
 
 void voltarMenu() {
   if (tela == DEAUTH) dxSair();
   else if (tela == BTRACK) btSair();
+  else if (tela == SENT) snSair();
   tela = MENU;
 }
 
@@ -1142,6 +1532,9 @@ void tratarTeclado() {
   // TAB: troca a vista do detector
   if (st.tab && tela == DEAUTH) { dxVista = (dxVista == CANAIS) ? LISTA : CANAIS; return; }
 
+  // DEL apaga a senha no Sentinela
+  if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
+
   // ENTER
   if (st.enter) {
     if (tela == MENU) abrir(menuSel);
@@ -1151,10 +1544,17 @@ void tratarTeclado() {
     else if (tela == ETWIN) {
       if (!etSusp.empty()) etDetalhe = !etDetalhe;
     }
+    else if (tela == SENT) snEnter();
     return;
   }
 
   for (char c : st.word) {
+    // na tela de senha do Sentinela, as teclas sao digitacao
+    if (tela == SENT && snEstado == SN_SENHA) {
+      if (c == '`') snEstado = SN_ESCOLHER;   // cancela e volta a escolher a rede
+      else snChar(c);
+      continue;
+    }
     // g gira a tela em qualquer lugar
     if (c == 'g' || c == 'G') {
       rotacao = (rotacao + 1) % 4;
@@ -1173,6 +1573,7 @@ void tratarTeclado() {
     else if (tela == DEAUTH) dxTeclado(c);
     else if (tela == ETWIN) etTeclado(c);
     else if (tela == BTRACK) btTeclado(c);
+    else if (tela == SENT) snTeclado(c);
   }
 }
 
@@ -1200,6 +1601,7 @@ void loop() {
   else if (tela == DEAUTH) dxLoop();
   else if (tela == ETWIN) etLoop();
   else if (tela == BTRACK) btLoop();
+  else if (tela == SENT) snLoop();
 
   if (millis() - ultimoDesenho > 60) {
     ultimoDesenho = millis();
@@ -1207,6 +1609,7 @@ void loop() {
     else if (tela == RADAR) rdDesenhar();
     else if (tela == DEAUTH) dxDesenhar();
     else if (tela == ETWIN) etDesenhar();
-    else btDesenhar();
+    else if (tela == BTRACK) btDesenhar();
+    else snDesenhar();
   }
 }
