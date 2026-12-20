@@ -17,6 +17,7 @@
 #include "lwip/etharp.h"
 #include "esp_netif.h"
 #include "esp_netif_net_stack.h"
+#include <esp_now.h>
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -26,7 +27,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -41,10 +42,11 @@ static const uint16_t COR_ICONE = 0x49C2;
 static const uint16_t COR_ICONE_FRACO = 0x9C4B;
 
 // menu
-static int menuSel = 0;
+static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede"};
-static const int MENU_N = 5;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW"};
+static const int MENU_N = 6;
+static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
 // Utilitarios comuns
@@ -1389,66 +1391,252 @@ void snDesenhar() {
 }
 
 // =====================================================================
+//  CHAT ESP-NOW (conversa direta entre dois Cardputers, sem WiFi/internet)
+// =====================================================================
+
+static const uint8_t CH_CANAL = 1;   // os dois aparelhos precisam do mesmo canal
+
+struct ChRx { uint8_t mac[6]; char texto[200]; };
+static const int CHRING = 16;
+static volatile ChRx chRing[CHRING];
+static volatile uint16_t chH = 0, chT = 0;
+
+struct ChLinha { String quem; String txt; bool meu; };
+static std::vector<ChLinha> chHist;
+static String chInput = "";
+static String chMeuId = "----";
+static bool chIniciado = false;
+static uint32_t chBeep = 0;
+
+String idMac(const uint8_t *m) {
+  char b[6];
+  snprintf(b, sizeof(b), "%02X%02X", m[4], m[5]);
+  return String(b);
+}
+
+void chOnRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  uint16_t h = chH, nx = (h + 1) % CHRING;
+  if (nx == chT) return;
+  ChRx &r = (ChRx &)chRing[h];
+  memcpy(r.mac, mac, 6);
+  int n = len;
+  if (n > 199) n = 199;
+  if (n < 0) n = 0;
+  memcpy(r.texto, data, n);
+  r.texto[n] = 0;
+  chH = nx;
+}
+
+void chEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(40);
+  esp_wifi_set_channel(CH_CANAL, WIFI_SECOND_CHAN_NONE);
+
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  chMeuId = idMac(mac);
+
+  chHist.clear();
+  chInput = "";
+  chT = chH;
+
+  if (esp_now_init() == ESP_OK) {
+    esp_now_register_recv_cb(chOnRecv);
+    esp_now_peer_info_t p;
+    memset(&p, 0, sizeof(p));
+    memset(p.peer_addr, 0xFF, 6);      // broadcast: fala com todos no canal
+    p.channel = CH_CANAL;
+    p.encrypt = false;
+    esp_now_add_peer(&p);
+    chIniciado = true;
+  }
+}
+
+void chSair() {
+  if (!chIniciado) return;
+  esp_now_deinit();
+  chIniciado = false;
+}
+
+void chProcessar() {
+  while (chT != chH) {
+    ChRx r = (ChRx &)chRing[chT];
+    chT = (chT + 1) % CHRING;
+    ChLinha l;
+    l.quem = idMac(r.mac);
+    l.txt = String(r.texto);
+    l.meu = false;
+    chHist.push_back(l);
+    if (chHist.size() > 40) chHist.erase(chHist.begin());
+    if (millis() - chBeep > 400) { M5Cardputer.Speaker.tone(2000, 50); chBeep = millis(); }
+  }
+}
+
+void chEnviar() {
+  if (!chInput.length() || !chIniciado) return;
+  uint8_t bc[6];
+  memset(bc, 0xFF, 6);
+  esp_now_send(bc, (const uint8_t *)chInput.c_str(), chInput.length() + 1);
+  ChLinha l;
+  l.quem = "voce";
+  l.txt = chInput;
+  l.meu = true;
+  chHist.push_back(l);
+  if (chHist.size() > 40) chHist.erase(chHist.begin());
+  chInput = "";
+}
+
+void chChar(char c) {
+  if (c >= 32 && c < 127 && chInput.length() < 180) chInput += c;
+}
+void chDel() {
+  if (chInput.length()) chInput.remove(chInput.length() - 1);
+}
+
+void chLoop() {
+  chProcessar();
+}
+
+void chDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Chat ESP-NOW", 4, 0);
+  cv.setTextColor(chIniciado ? TFT_GREEN : TFT_RED);
+  cv.setTextDatum(top_right);
+  cv.drawString("Eu:" + chMeuId, 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  const int y0 = 20, lh = 17, maxl = 5;
+  int total = chHist.size();
+  int ini = total > maxl ? total - maxl : 0;
+  int y = y0;
+  if (total == 0) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Digite e aperte ENTER", 4, y0 + 4);
+  }
+  for (int i = ini; i < total; i++) {
+    const ChLinha &l = chHist[i];
+    cv.setTextColor(l.meu ? TFT_GREENYELLOW : TFT_WHITE);
+    cv.setTextDatum(top_left);
+    String pre = l.meu ? "voce: " : (l.quem + ": ");
+    cv.drawString(cortar(pre + l.txt, 234), 4, y);
+    y += lh;
+  }
+
+  cv.drawRect(2, 112, 236, 21, TFT_DARKGREY);
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_left);
+  String vis = chInput;
+  if ((millis() / 500) % 2) vis += "_";
+  cv.drawString(cortar(vis, 228), 6, 122);
+  cv.setTextDatum(top_left);
+  cv.pushSprite(0, 0);
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
 // icone do Radar: circulos concentricos + linha de varredura + blip
-void iconeRadar(int cx, int cy, float esc, uint16_t cor, uint16_t corBlip) {
+void iconeRadar(int cx, int cy, float esc, bool on) {
   int r = (int)(24 * esc);
   if (r < 3) r = 3;
-  cv.drawCircle(cx, cy, r, cor);
-  cv.drawCircle(cx, cy, (int)(r * 0.66f), cor);
-  cv.drawCircle(cx, cy, (int)(r * 0.33f), cor);
+  uint16_t anel = on ? TFT_DARKCYAN : COR_ICONE_FRACO;
+  uint16_t varr = on ? TFT_DARKGREEN : COR_ICONE_FRACO;
+  uint16_t blip = on ? TFT_RED : COR_ICONE_FRACO;
+  cv.drawCircle(cx, cy, r, anel);
+  cv.drawCircle(cx, cy, (int)(r * 0.66f), anel);
+  cv.drawCircle(cx, cy, (int)(r * 0.33f), anel);
   float ang = -0.6f;
-  cv.drawLine(cx, cy, cx + (int)(r * cosf(ang)), cy + (int)(r * sinf(ang)), cor);
-  cv.fillCircle(cx + (int)(r * 0.5f), cy - (int)(r * 0.38f), max(1, (int)(2.5f * esc)), corBlip);
+  cv.drawLine(cx, cy, cx + (int)(r * cosf(ang)), cy + (int)(r * sinf(ang)), varr);
+  cv.fillCircle(cx + (int)(r * 0.5f), cy - (int)(r * 0.38f), max(1, (int)(2.5f * esc)), blip);
 }
 
 // icone do Detector: triangulo de alerta com "!"
-void iconeDeauth(int cx, int cy, float esc, uint16_t cor) {
+void iconeDeauth(int cx, int cy, float esc, bool on) {
   int r = (int)(24 * esc);
   if (r < 3) r = 3;
   int ty = cy - (int)(r * 0.85f);
   int by = cy + (int)(r * 0.70f);
-  cv.fillTriangle(cx, ty, cx - r, by, cx + r, by, cor);
+  uint16_t tri = on ? TFT_RED : COR_ICONE_FRACO;
+  uint16_t ex = on ? TFT_YELLOW : COR_AREIA;
+  cv.fillTriangle(cx, ty, cx - r, by, cx + r, by, tri);
   int exH = (int)(r * 0.50f);
   int exTop = ty + (int)(r * 0.48f);
   int exW = max(2, (int)(3 * esc));
-  cv.fillRect(cx - exW / 2, exTop, exW, exH, TFT_BLACK);
-  cv.fillCircle(cx, exTop + exH + (int)(3 * esc), max(1, (int)(2 * esc)), TFT_BLACK);
+  cv.fillRect(cx - exW / 2, exTop, exW, exH, ex);
+  cv.fillCircle(cx, exTop + exH + (int)(3 * esc), max(1, (int)(2 * esc)), ex);
 }
 
 // icone do Evil Twin: dois cartoes sobrepostos (clone/gemeo)
-void iconeEvilTwin(int cx, int cy, float esc, uint16_t cor) {
+void iconeEvilTwin(int cx, int cy, float esc, bool on) {
   int w = (int)(20 * esc), h = (int)(26 * esc);
   int off = (int)(6 * esc);
   int rr = max(1, (int)(3 * esc));
-  cv.drawRoundRect(cx - w / 2 + off, cy - h / 2 - off, w, h, rr, cor);
-  cv.fillRoundRect(cx - w / 2 - off, cy - h / 2 + off, w, h, rr, cor);
+  uint16_t tras = on ? TFT_PURPLE : COR_ICONE_FRACO;
+  uint16_t frente = on ? TFT_MAGENTA : COR_ICONE_FRACO;
+  cv.drawRoundRect(cx - w / 2 + off, cy - h / 2 - off, w, h, rr, tras);
+  cv.fillRoundRect(cx - w / 2 - off, cy - h / 2 + off, w, h, rr, frente);
 }
 
 // icone do Anti-Tracker: mira / crosshair
-void iconeTracker(int cx, int cy, float esc, uint16_t cor) {
+void iconeTracker(int cx, int cy, float esc, bool on) {
   int r = (int)(22 * esc);
   if (r < 3) r = 3;
-  cv.drawCircle(cx, cy, r, cor);
-  cv.drawCircle(cx, cy, (int)(r * 0.5f), cor);
+  uint16_t ext_c = on ? TFT_RED : COR_ICONE_FRACO;
+  uint16_t int_c = on ? TFT_MAROON : COR_ICONE_FRACO;
+  uint16_t cen = on ? TFT_NAVY : COR_ICONE_FRACO;
+  cv.drawCircle(cx, cy, r, ext_c);
+  cv.drawCircle(cx, cy, (int)(r * 0.5f), int_c);
   int ext = r + (int)(4 * esc);
-  cv.drawFastHLine(cx - ext, cy, 2 * ext, cor);
-  cv.drawFastVLine(cx, cy - ext, 2 * ext, cor);
-  cv.fillCircle(cx, cy, max(1, (int)(2.5f * esc)), cor);
+  cv.drawFastHLine(cx - ext, cy, 2 * ext, ext_c);
+  cv.drawFastVLine(cx, cy - ext, 2 * ext, ext_c);
+  cv.fillCircle(cx, cy, max(1, (int)(2.5f * esc)), cen);
 }
 
-// icone do Sentinela: casa com um ponto (rede de casa vigiada)
-void iconeSentinela(int cx, int cy, float esc, uint16_t cor) {
+// icone do Sentinela: casa (telhado + parede + porta)
+void iconeSentinela(int cx, int cy, float esc, bool on) {
   int r = (int)(22 * esc);
   if (r < 3) r = 3;
   int teto = cy - r;
   int base = cy - (int)(r * 0.1f);
-  cv.fillTriangle(cx, teto, cx - r, base, cx + r, base, cor);
+  uint16_t telh = on ? TFT_MAROON : COR_ICONE_FRACO;
+  uint16_t par = on ? TFT_NAVY : COR_ICONE_FRACO;
+  uint16_t porta = on ? TFT_DARKGREEN : COR_AREIA;
+  cv.fillTriangle(cx, teto, cx - r, base, cx + r, base, telh);
   int bw = (int)(r * 1.3f), bh = (int)(r * 0.95f);
-  cv.drawRect(cx - bw / 2, base, bw, bh, cor);
-  cv.fillCircle(cx, base + bh / 2, max(1, (int)(3 * esc)), cor);
+  cv.fillRect(cx - bw / 2, base, bw, bh, par);
+  cv.fillCircle(cx, base + bh / 2, max(1, (int)(3 * esc)), porta);
+}
+
+// icone do Chat: dois baloes de fala (um atras, um na frente com reticencias)
+void iconeChat(int cx, int cy, float esc, bool on) {
+  uint16_t balTras = on ? TFT_DARKGREEN : COR_ICONE_FRACO;
+  uint16_t balFrente = on ? TFT_DARKCYAN : COR_ICONE_FRACO;
+  // balao de tras (menor, deslocado pra cima/direita)
+  int w2 = (int)(22 * esc), h2 = (int)(15 * esc);
+  cv.fillRoundRect(cx - w2 / 2 + (int)(8 * esc), cy - h2 / 2 - (int)(8 * esc),
+                   w2, h2, max(2, (int)(4 * esc)), balTras);
+  // balao da frente
+  int w = (int)(32 * esc), h = (int)(21 * esc);
+  int x = cx - w / 2 - (int)(3 * esc), yb = cy - h / 2 + (int)(2 * esc);
+  int rr = max(2, (int)(5 * esc));
+  cv.fillRoundRect(x, yb, w, h, rr, balFrente);
+  cv.fillTriangle(x + (int)(7 * esc), yb + h - 1,
+                  x + (int)(7 * esc), yb + h + (int)(8 * esc),
+                  x + (int)(16 * esc), yb + h - 1, balFrente);
+  // reticencias no balao da frente
+  int py = yb + h / 2;
+  int d = max(1, (int)(2 * esc));
+  int fcx = x + w / 2;
+  for (int k = -1; k <= 1; k++)
+    cv.fillCircle(fcx + k * (int)(7 * esc), py, d, COR_AREIA);
 }
 
 void menuDesenhar() {
@@ -1460,23 +1648,24 @@ void menuDesenhar() {
   desenharBateria();
   mostrarRot();
 
-  // desliza suave em direcao ao item selecionado
-  menuPos += (menuSel - menuPos) * 0.28f;
-  if (fabsf(menuSel - menuPos) < 0.01f) menuPos = menuSel;
+  // desliza suave em direcao ao alvo (continuo = giro infinito)
+  menuPos += (menuAlvo - menuPos) * 0.28f;
+  if (fabsf(menuAlvo - menuPos) < 0.01f) menuPos = menuAlvo;
 
   const int cyc = 56;          // centro vertical dos icones
   const int espaco = 120;      // distancia entre os itens
-  int central = constrain((int)roundf(menuPos), 0, MENU_N - 1);
+  int centralK = (int)lroundf(menuPos);
 
-  // desenha os laterais primeiro e o selecionado por cima
+  // janela de slots ao redor do centro; item logico = k modulo N (repete dos dois lados)
   for (int ordem = 0; ordem < 2; ordem++) {
-    for (int i = 0; i < MENU_N; i++) {
-      bool aceso = (i == central);
+    for (int k = centralK - 2; k <= centralK + 2; k++) {
+      bool aceso = (k == centralK);
       if ((ordem == 0 && aceso) || (ordem == 1 && !aceso)) continue;
 
-      float dist = fabsf(i - menuPos);
-      float esc = 1.0f - constrain(dist, 0.0f, 1.0f) * 0.42f;   // cresce no centro
-      int cx = 120 + (int)((i - menuPos) * espaco);
+      int i = ((k % MENU_N) + MENU_N) % MENU_N;
+      float dist = fabsf(k - menuPos);
+      float esc = 1.0f - constrain(dist, 0.0f, 1.0f) * 0.42f;
+      int cx = 120 + (int)((k - menuPos) * espaco);
       if (cx < -40 || cx > 280) continue;
 
       int boxR = (int)(30 * esc);
@@ -1486,30 +1675,34 @@ void menuDesenhar() {
       if (aceso)   // borda dupla reforca o selecionado
         cv.drawRoundRect(cx - boxR + 1, cyc - boxR + 1, 2 * boxR - 2, 2 * boxR - 2, rr, COR_MOSTARDA);
 
-      uint16_t ci = aceso ? COR_ICONE : COR_ICONE_FRACO;
       float ei = esc * 0.76f;   // icone um pouco menor que a caixa
-      if (i == 0) iconeRadar(cx, cyc, ei, ci, aceso ? 0xA000 : ci);
-      else if (i == 1) iconeDeauth(cx, cyc, ei, ci);
-      else if (i == 2) iconeEvilTwin(cx, cyc, ei, ci);
-      else if (i == 3) iconeTracker(cx, cyc, ei, ci);
-      else iconeSentinela(cx, cyc, ei, ci);
+      if (i == 0) iconeRadar(cx, cyc, ei, aceso);
+      else if (i == 1) iconeDeauth(cx, cyc, ei, aceso);
+      else if (i == 2) iconeEvilTwin(cx, cyc, ei, aceso);
+      else if (i == 3) iconeTracker(cx, cyc, ei, aceso);
+      else if (i == 4) iconeSentinela(cx, cyc, ei, aceso);
+      else iconeChat(cx, cyc, ei, aceso);
     }
   }
 
-  // setas laterais
+  int sel = menuSelAtual();
+
+  // setas laterais (sempre visiveis, pois gira infinito)
   cv.setTextColor(TFT_LIGHTGREY);
-  if (menuSel > 0) { cv.setTextDatum(middle_left); cv.drawString("<", 4, cyc); }
-  if (menuSel < MENU_N - 1) { cv.setTextDatum(middle_right); cv.drawString(">", 236, cyc); }
+  cv.setTextDatum(middle_left);
+  cv.drawString("<", 4, cyc);
+  cv.setTextDatum(middle_right);
+  cv.drawString(">", 236, cyc);
 
   // nome do item central
   cv.setTextColor(TFT_WHITE);
   cv.setTextDatum(middle_center);
-  cv.drawString(menuItens[menuSel], 120, 100);
+  cv.drawString(menuItens[sel], 120, 100);
 
   // bolinhas indicadoras
   float x0 = 120 - (MENU_N - 1) * 6.0f;
   for (int i = 0; i < MENU_N; i++)
-    cv.fillCircle((int)(x0 + i * 12), 116, 2, i == menuSel ? TFT_WHITE : TFT_DARKGREY);
+    cv.fillCircle((int)(x0 + i * 12), 116, 2, i == sel ? TFT_WHITE : TFT_DARKGREY);
 
   cv.setTextColor(TFT_DARKGREY);
   cv.setTextDatum(bottom_center);
@@ -1519,9 +1712,9 @@ void menuDesenhar() {
 }
 
 void menuTeclado(char c) {
-  // carrossel horizontal: seta esquerda (,) e direita (/)
-  if (c == ',' || c == ';') { if (menuSel > 0) menuSel--; }
-  else if (c == '/' || c == '.') { if (menuSel < MENU_N - 1) menuSel++; }
+  // carrossel infinito: esquerda (,) e direita (/), sem parar nas pontas
+  if (c == ',' || c == ';') menuAlvo--;
+  else if (c == '/' || c == '.') menuAlvo++;
 }
 
 void abrir(int item) {
@@ -1529,13 +1722,15 @@ void abrir(int item) {
   else if (item == 1) { tela = DEAUTH; dxEntrar(); }
   else if (item == 2) { tela = ETWIN; etEntrar(); }
   else if (item == 3) { tela = BTRACK; btEntrar(); }
-  else { tela = SENT; snEntrar(); }
+  else if (item == 4) { tela = SENT; snEntrar(); }
+  else { tela = CHAT; chEntrar(); }
 }
 
 void voltarMenu() {
   if (tela == DEAUTH) dxSair();
   else if (tela == BTRACK) btSair();
   else if (tela == SENT) snSair();
+  else if (tela == CHAT) chSair();
   tela = MENU;
 }
 
@@ -1550,12 +1745,13 @@ void tratarTeclado() {
   // TAB: troca a vista do detector
   if (st.tab && tela == DEAUTH) { dxVista = (dxVista == CANAIS) ? LISTA : CANAIS; return; }
 
-  // DEL apaga a senha no Sentinela
+  // DEL apaga texto no Sentinela (senha) e no Chat
   if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
+  if (st.del && tela == CHAT) { chDel(); return; }
 
   // ENTER
   if (st.enter) {
-    if (tela == MENU) abrir(menuSel);
+    if (tela == MENU) abrir(menuSelAtual());
     else if (tela == RADAR) {
       if (!rdRedes.empty()) rdDetalhe = !rdDetalhe;
     }
@@ -1563,10 +1759,17 @@ void tratarTeclado() {
       if (!etSusp.empty()) etDetalhe = !etDetalhe;
     }
     else if (tela == SENT) snEnter();
+    else if (tela == CHAT) chEnviar();
     return;
   }
 
   for (char c : st.word) {
+    // no chat, as teclas sao digitacao (` volta ao menu)
+    if (tela == CHAT) {
+      if (c == '`') voltarMenu();
+      else chChar(c);
+      continue;
+    }
     // na tela de senha do Sentinela, as teclas sao digitacao
     if (tela == SENT && snEstado == SN_SENHA) {
       if (c == '`') snEstado = SN_ESCOLHER;   // cancela e volta a escolher a rede
@@ -1592,6 +1795,7 @@ void tratarTeclado() {
     else if (tela == ETWIN) etTeclado(c);
     else if (tela == BTRACK) btTeclado(c);
     else if (tela == SENT) snTeclado(c);
+    // CHAT ja tratado no inicio do laco
   }
 }
 
@@ -1620,6 +1824,7 @@ void loop() {
   else if (tela == ETWIN) etLoop();
   else if (tela == BTRACK) btLoop();
   else if (tela == SENT) snLoop();
+  else if (tela == CHAT) chLoop();
 
   if (millis() - ultimoDesenho > 60) {
     ultimoDesenho = millis();
@@ -1628,6 +1833,7 @@ void loop() {
     else if (tela == DEAUTH) dxDesenhar();
     else if (tela == ETWIN) etDesenhar();
     else if (tela == BTRACK) btDesenhar();
-    else snDesenhar();
+    else if (tela == SENT) snDesenhar();
+    else chDesenhar();
   }
 }
