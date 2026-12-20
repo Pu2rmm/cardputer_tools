@@ -18,6 +18,8 @@
 #include "esp_netif.h"
 #include "esp_netif_net_stack.h"
 #include <esp_now.h>
+#include <Preferences.h>
+#include <time.h>
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -40,6 +42,12 @@ static const uint16_t COR_AREIA = 0xEF39;
 static const uint16_t COR_MOSTARDA = 0xCD04;
 static const uint16_t COR_ICONE = 0x49C2;
 static const uint16_t COR_ICONE_FRACO = 0x9C4B;
+
+// descanso de tela (relogio apos inatividade)
+static uint32_t ultimoInput = 0;
+static bool descanso = false;
+static const uint32_t DESCANSO_MS = 30000;
+static Preferences prefs;
 
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
@@ -1173,7 +1181,9 @@ void snSweep() {
 void snEntrar() {
   esp_wifi_set_promiscuous(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
   WiFi.disconnect();
+  delay(80);
   snEstado = SN_ESCOLHER;
   snRedes.clear();
   snDisp.clear();
@@ -1218,7 +1228,16 @@ void snTeclado(char c) {
 void snLoop() {
   if (snEstado == SN_ESCOLHER) snColetarRedes();
   else if (snEstado == SN_CONECTANDO) {
-    if (WiFi.status() == WL_CONNECTED) { snPrepararMonitor(); snEstado = SN_MONITOR; }
+    if (WiFi.status() == WL_CONNECTED) {
+      // salva a rede e acerta o relogio (NTP) ao conectar
+      prefs.begin("cfg", false);
+      prefs.putString("ssid", snSsid);
+      prefs.putString("pass", snPass);
+      prefs.end();
+      configTime(-3 * 3600, 0, "pool.ntp.org", "time.google.com");  // fuso de Sao Paulo (UTC-3)
+      snPrepararMonitor();
+      snEstado = SN_MONITOR;
+    }
     else if (millis() - snConIni > 15000) snEstado = SN_ERRO;
   } else if (snEstado == SN_MONITOR) snSweep();
 }
@@ -1740,6 +1759,11 @@ void voltarMenu() {
 
 void tratarTeclado() {
   if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
+
+  // qualquer tecla reseta o timer; se estava em descanso, so acorda (ignora a tecla)
+  ultimoInput = millis();
+  if (descanso) { descanso = false; return; }
+
   auto st = M5Cardputer.Keyboard.keysState();
 
   // TAB: troca a vista do detector
@@ -1799,6 +1823,116 @@ void tratarTeclado() {
   }
 }
 
+// --- flip clock com animacao de "pa caindo" ---
+static M5Canvas flipA(&M5Cardputer.Display);   // cartao novo
+static M5Canvas flipB(&M5Cardputer.Display);   // cartao velho
+static bool flipInit = false;
+static const int CARD_W = 74, CARD_H = 78;
+static String curVal[3] = {"", "", ""};
+static String oldVal[3] = {"", "", ""};
+static uint32_t animT[3] = {0, 0, 0};
+static const uint32_t FLIP_MS = 360;
+
+void renderCard(M5Canvas &sp, const char *txt, uint16_t corTxt) {
+  sp.fillSprite(TFT_BLACK);
+  sp.fillRoundRect(0, 0, CARD_W, CARD_H, 7, 0x2104);
+  sp.drawRoundRect(0, 0, CARD_W, CARD_H, 7, 0x4208);
+  sp.drawFastHLine(3, CARD_H / 2, CARD_W - 6, TFT_BLACK);
+  sp.setFont(&fonts::Font7);
+  sp.setTextColor(corTxt);
+  sp.setTextDatum(middle_center);
+  sp.drawString(txt, CARD_W / 2, CARD_H / 2);
+}
+
+void drawFlipCard(int x, int y, const char *novo, const char *velho, float p, uint16_t corTxt) {
+  renderCard(flipA, novo, corTxt);
+  if (p < 1.0f) renderCard(flipB, velho, corTxt);
+
+  // metade de cima: o novo ja aparece
+  cv.setClipRect(x, y, CARD_W, CARD_H / 2);
+  flipA.pushSprite(&cv, x, y);
+  cv.clearClipRect();
+  // metade de baixo: velho durante a anim, novo quando parado
+  cv.setClipRect(x, y + CARD_H / 2, CARD_W, CARD_H - CARD_H / 2);
+  (p < 1.0f ? flipB : flipA).pushSprite(&cv, x, y);
+  cv.clearClipRect();
+
+  if (p < 1.0f) {
+    if (p < 0.5f) {
+      float f = 1.0f - p * 2.0f;            // pa de cima (velho) tombando: 1 -> 0
+      int hh = (int)((CARD_H / 2) * f);
+      if (hh > 0) {
+        cv.setClipRect(x, y, CARD_W, hh);
+        flipB.pushRotateZoom(&cv, x + CARD_W / 2.0f, y + (CARD_H * f) / 2.0f, 0.0f, 1.0f, f);
+        cv.clearClipRect();
+      }
+    } else {
+      float g = (p - 0.5f) * 2.0f;          // pa de baixo (novo) assentando: 0 -> 1
+      int hh = (int)((CARD_H / 2) * g);
+      if (hh > 0) {
+        cv.setClipRect(x, y + CARD_H / 2, CARD_W, hh);
+        flipA.pushRotateZoom(&cv, x + CARD_W / 2.0f, y + CARD_H - (CARD_H * g) / 2.0f, 0.0f, 1.0f, g);
+        cv.clearClipRect();
+      }
+    }
+  }
+}
+
+void desenharDescanso() {
+  if (!flipInit) {
+    flipA.setColorDepth(16); flipA.createSprite(CARD_W, CARD_H);
+    flipB.setColorDepth(16); flipB.createSprite(CARD_W, CARD_H);
+    flipInit = true;
+  }
+  cv.fillSprite(TFT_BLACK);
+  struct tm ti;
+  bool ok = getLocalTime(&ti, 5) && (ti.tm_year + 1900) >= 2024;
+
+  const int cx[3] = {8, 86, 164};
+  const int cy = 8;
+
+  if (ok) {
+    int h12 = ti.tm_hour % 12;
+    if (h12 == 0) h12 = 12;
+    char sh[4], sm[4], ss[4];
+    snprintf(sh, sizeof(sh), "%d", h12);
+    snprintf(sm, sizeof(sm), "%02d", ti.tm_min);
+    snprintf(ss, sizeof(ss), "%02d", ti.tm_sec);
+    const char *nv[3] = {sh, sm, ss};
+
+    for (int i = 0; i < 3; i++) {
+      String s = String(nv[i]);
+      if (curVal[i] == "") { curVal[i] = s; oldVal[i] = s; animT[i] = 0; }
+      else if (s != curVal[i]) { oldVal[i] = curVal[i]; curVal[i] = s; animT[i] = millis(); }
+      float p = (animT[i] == 0) ? 1.0f : (millis() - animT[i]) / (float)FLIP_MS;
+      if (p > 1.0f) p = 1.0f;
+      drawFlipCard(cx[i], cy, curVal[i].c_str(), oldVal[i].c_str(), p, TFT_WHITE);
+    }
+
+    const char *ampm = ti.tm_hour < 12 ? "AM" : "PM";
+    cv.setFont(&fonts::Font2);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(bottom_left);
+    cv.drawString(ampm, cx[0] + 4, cy + CARD_H - 4);
+
+    const char *dias[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sab"};
+    char data[16];
+    strftime(data, sizeof(data), "%d/%m/%Y", &ti);
+    cv.setTextColor(TFT_CYAN);
+    cv.setTextDatum(middle_center);
+    cv.drawString(String(dias[ti.tm_wday]) + "  " + data, 120, cy + CARD_H + 20);
+  } else {
+    for (int i = 0; i < 3; i++) drawFlipCard(cx[i], cy, "--", "--", 1.0f, TFT_DARKGREY);
+    cv.setFont(&fonts::Font2);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextDatum(middle_center);
+    cv.drawString("abra o Sentinela p/ ajustar a hora", 120, cy + CARD_H + 20);
+  }
+  cv.setFont(&fonts::Font2);
+  cv.setTextDatum(top_left);
+  cv.pushSprite(0, 0);
+}
+
 void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
@@ -1813,6 +1947,26 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   delay(100);
+
+  // se ja tem rede salva, conecta rapido so para acertar o relogio e ja desconecta
+  // (deixa o WiFi livre para as varreduras do Radar/Sentinela/Evil Twin)
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (ss.length()) {
+    configTime(-3 * 3600, 0, "pool.ntp.org", "time.google.com");
+    WiFi.begin(ss.c_str(), pw.c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 5000) delay(100);
+    if (WiFi.status() == WL_CONNECTED) { struct tm ti; getLocalTime(&ti, 3000); }
+    WiFi.disconnect(true);
+    delay(50);
+    WiFi.mode(WIFI_STA);
+  }
+  WiFi.setAutoReconnect(false);   // nada de reconexao automatica atrapalhando o scan
+
+  ultimoInput = millis();
 }
 
 void loop() {
@@ -1826,9 +1980,14 @@ void loop() {
   else if (tela == SENT) snLoop();
   else if (tela == CHAT) chLoop();
 
+  // entra em descanso apos inatividade (as ferramentas continuam rodando por baixo)
+  if (!descanso && millis() - ultimoInput > DESCANSO_MS) descanso = true;
+
   if (millis() - ultimoDesenho > 60) {
     ultimoDesenho = millis();
-    if (tela == MENU) menuDesenhar();
+    if (descanso) {
+      desenharDescanso();
+    } else if (tela == MENU) menuDesenhar();
     else if (tela == RADAR) rdDesenhar();
     else if (tela == DEAUTH) dxDesenhar();
     else if (tela == ETWIN) etDesenhar();
