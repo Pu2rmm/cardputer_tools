@@ -11,6 +11,10 @@
 // =====================================================================
 
 #include <M5Cardputer.h>
+#ifdef TELA_EXTERNA
+#include <lgfx/v1/panel/Panel_ST7789.hpp>
+#include <lgfx/v1/platforms/esp32/Bus_SPI.hpp>
+#endif
 #include <WiFi.h>
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
@@ -48,6 +52,57 @@ static uint32_t ultimoInput = 0;
 static bool descanso = false;
 static const uint32_t DESCANSO_MS = 30000;
 static Preferences prefs;
+
+// ---- tela externa 320x240 do kit do ADV (so no alvo cardputer_adv) ----
+#ifdef TELA_EXTERNA
+class LGFX_Ext : public lgfx::v1::LGFX_Device {
+  lgfx::v1::Panel_ST7789 _panel;
+  lgfx::v1::Bus_SPI _bus;
+public:
+  LGFX_Ext() {
+    { auto c = _bus.config();
+      c.spi_host = SPI2_HOST;
+      c.spi_mode = 0;
+      c.freq_write = 20000000;
+      c.freq_read = 16000000;
+      c.spi_3wire = true;
+      c.use_lock = true;
+      c.dma_channel = SPI_DMA_CH_AUTO;
+      c.pin_sclk = 40;   // SCL
+      c.pin_mosi = 14;   // SDA
+      c.pin_miso = -1;
+      c.pin_dc   = 6;    // DC
+      _bus.config(c);
+      _panel.setBus(&_bus);
+    }
+    { auto c = _panel.config();
+      c.pin_cs   = 5;    // CS
+      c.pin_rst  = 3;    // RES
+      c.pin_busy = -1;
+      c.panel_width  = 240;
+      c.panel_height = 320;
+      c.offset_x = 0;
+      c.offset_y = 0;
+      c.readable = false;
+      c.invert = false;
+      c.rgb_order = false;
+      c.bus_shared = false;
+      _panel.config(c);
+    }
+    setPanel(&_panel);
+  }
+};
+static LGFX_Ext telaExt;
+#endif
+
+// entrega a imagem: tela nativa e, no modo ADV, tambem a tela grande (espelhada)
+void flushTela() {
+  cv.pushSprite(0, 0);
+#ifdef TELA_EXTERNA
+  // 240x135 -> centralizado na tela de 320x240 (fator ~1.33 cabe na largura)
+  cv.pushRotateZoom(&telaExt, 160, 120, 0.0f, 1.333f, 1.333f);
+#endif
+}
 
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
@@ -231,7 +286,7 @@ void rdDesenhar() {
     cv.setTextDatum(bottom_right);
     cv.drawString("ENTER volta", 236, 134);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -240,7 +295,7 @@ void rdDesenhar() {
     cv.setTextDatum(middle_center);
     cv.drawString(rdEscaneando ? "Escaneando..." : "Nenhuma rede. [r]", 120, 75);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -271,7 +326,7 @@ void rdDesenhar() {
     cv.drawString(String(r.rssi), 232, y);
     cv.setTextDatum(top_left);
   }
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 void rdLoop() {
@@ -604,7 +659,7 @@ void dxDesenhar() {
 
   if (dxVista == CANAIS) dxDesenharCanais();
   else dxDesenharLista();
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 void dxLoop() {
@@ -752,7 +807,7 @@ void etDesenhar() {
     cv.setTextDatum(bottom_right);
     cv.drawString("ENTER volta", 236, 134);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -761,7 +816,7 @@ void etDesenhar() {
     cv.setTextColor(etEscaneando ? TFT_LIGHTGREY : TFT_GREEN);
     cv.drawString(etEscaneando ? "Escaneando..." : "Nenhum nome duplicado", 120, 72);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -792,7 +847,7 @@ void etDesenhar() {
     cv.drawString(d, 236, y);
     cv.setTextDatum(top_left);
   }
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 void etLoop() {
@@ -982,7 +1037,7 @@ void btDesenhar() {
     cv.setTextDatum(middle_center);
     cv.drawString("Nenhum tracker por perto", 120, 86);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -1020,7 +1075,7 @@ void btDesenhar() {
     cv.setFont(&fonts::Font2);
     cv.setTextDatum(top_left);
   }
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 void btLoop() {
@@ -1268,7 +1323,7 @@ void snDesenhar() {
       cv.setTextDatum(middle_center);
       cv.drawString(snEscaneando ? "Escaneando..." : "Nenhuma rede [r]", 120, 80);
       cv.setTextDatum(top_left);
-      cv.pushSprite(0, 0);
+      flushTela();
       return;
     }
     const int LINHAS = 5, ALT = 18, y0 = 30;
@@ -1288,7 +1343,7 @@ void snDesenhar() {
       cv.drawString(String(r.rssi), 236, y);
       cv.setTextDatum(top_left);
     }
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -1311,7 +1366,7 @@ void snDesenhar() {
     cv.setTextFont(0);
     cv.drawString("ENTER conecta   DEL apaga   ` cancela", 4, 100);
     cv.setFont(&fonts::Font2);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -1323,7 +1378,7 @@ void snDesenhar() {
     cv.setTextColor(TFT_LIGHTGREY);
     cv.drawString(cortar(snSsid, 220), 120, 92);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -1335,7 +1390,7 @@ void snDesenhar() {
     cv.setTextColor(TFT_LIGHTGREY);
     cv.drawString("Senha errada? ENTER tenta outra", 120, 88);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -1379,7 +1434,7 @@ void snDesenhar() {
     cv.setTextDatum(middle_center);
     cv.drawString("Procurando aparelhos...", 120, 88);
     cv.setTextDatum(top_left);
-    cv.pushSprite(0, 0);
+    flushTela();
     return;
   }
 
@@ -1406,7 +1461,7 @@ void snDesenhar() {
     cv.drawString(m, 4, yy + 11);
     cv.setFont(&fonts::Font2);
   }
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 // =====================================================================
@@ -1555,7 +1610,7 @@ void chDesenhar() {
   if ((millis() / 500) % 2) vis += "_";
   cv.drawString(cortar(vis, 228), 6, 122);
   cv.setTextDatum(top_left);
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 // =====================================================================
@@ -1727,7 +1782,7 @@ void menuDesenhar() {
   cv.setTextDatum(bottom_center);
   cv.drawString("<  >  mover     ENTER  abrir", 120, 133);
   cv.setTextDatum(top_left);
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 void menuTeclado(char c) {
@@ -1823,114 +1878,79 @@ void tratarTeclado() {
   }
 }
 
-// --- flip clock com animacao de "pa caindo" ---
-static M5Canvas flipA(&M5Cardputer.Display);   // cartao novo
-static M5Canvas flipB(&M5Cardputer.Display);   // cartao velho
-static bool flipInit = false;
-static const int CARD_W = 74, CARD_H = 78;
-static String curVal[3] = {"", "", ""};
-static String oldVal[3] = {"", "", ""};
-static uint32_t animT[3] = {0, 0, 0};
-static const uint32_t FLIP_MS = 360;
-
-void renderCard(M5Canvas &sp, const char *txt, uint16_t corTxt) {
-  sp.fillSprite(TFT_BLACK);
-  sp.fillRoundRect(0, 0, CARD_W, CARD_H, 7, 0x2104);
-  sp.drawRoundRect(0, 0, CARD_W, CARD_H, 7, 0x4208);
-  sp.drawFastHLine(3, CARD_H / 2, CARD_W - 6, TFT_BLACK);
-  sp.setFont(&fonts::Font7);
-  sp.setTextColor(corTxt);
-  sp.setTextDatum(middle_center);
-  sp.drawString(txt, CARD_W / 2, CARD_H / 2);
-}
-
-void drawFlipCard(int x, int y, const char *novo, const char *velho, float p, uint16_t corTxt) {
-  renderCard(flipA, novo, corTxt);
-  if (p < 1.0f) renderCard(flipB, velho, corTxt);
-
-  // metade de cima: o novo ja aparece
-  cv.setClipRect(x, y, CARD_W, CARD_H / 2);
-  flipA.pushSprite(&cv, x, y);
-  cv.clearClipRect();
-  // metade de baixo: velho durante a anim, novo quando parado
-  cv.setClipRect(x, y + CARD_H / 2, CARD_W, CARD_H - CARD_H / 2);
-  (p < 1.0f ? flipB : flipA).pushSprite(&cv, x, y);
-  cv.clearClipRect();
-
-  if (p < 1.0f) {
-    if (p < 0.5f) {
-      float f = 1.0f - p * 2.0f;            // pa de cima (velho) tombando: 1 -> 0
-      int hh = (int)((CARD_H / 2) * f);
-      if (hh > 0) {
-        cv.setClipRect(x, y, CARD_W, hh);
-        flipB.pushRotateZoom(&cv, x + CARD_W / 2.0f, y + (CARD_H * f) / 2.0f, 0.0f, 1.0f, f);
-        cv.clearClipRect();
-      }
-    } else {
-      float g = (p - 0.5f) * 2.0f;          // pa de baixo (novo) assentando: 0 -> 1
-      int hh = (int)((CARD_H / 2) * g);
-      if (hh > 0) {
-        cv.setClipRect(x, y + CARD_H / 2, CARD_W, hh);
-        flipA.pushRotateZoom(&cv, x + CARD_W / 2.0f, y + CARD_H - (CARD_H * g) / 2.0f, 0.0f, 1.0f, g);
-        cv.clearClipRect();
-      }
-    }
-  }
+// --- relogio analogico (ponteiros) ---
+void ponteiro(int cx, int cy, float ang, int comp, int cauda, int esp, uint16_t cor) {
+  float a = ang * 0.0174533f;          // graus -> rad
+  float dx = sinf(a), dy = -cosf(a);
+  float px = -dy, py = dx;             // vetor perpendicular (espessura)
+  int x1 = cx + (int)(dx * comp), y1 = cy + (int)(dy * comp);
+  int x0 = cx - (int)(dx * cauda), y0 = cy - (int)(dy * cauda);
+  for (int e = -esp; e <= esp; e++)
+    cv.drawLine(x0 + (int)(px * e), y0 + (int)(py * e),
+                x1 + (int)(px * e), y1 + (int)(py * e), cor);
 }
 
 void desenharDescanso() {
-  if (!flipInit) {
-    flipA.setColorDepth(16); flipA.createSprite(CARD_W, CARD_H);
-    flipB.setColorDepth(16); flipB.createSprite(CARD_W, CARD_H);
-    flipInit = true;
-  }
   cv.fillSprite(TFT_BLACK);
   struct tm ti;
   bool ok = getLocalTime(&ti, 5) && (ti.tm_year + 1900) >= 2024;
 
-  const int cx[3] = {8, 86, 164};
-  const int cy = 8;
+  const int cx = 120, cy = 60, R = 55;
+
+  // mostrador
+  cv.fillCircle(cx, cy, R, 0x10A2);          // fundo azul-escuro
+  cv.drawCircle(cx, cy, R, TFT_WHITE);
+  cv.drawCircle(cx, cy, R - 1, 0xAD55);
+  cv.drawCircle(cx, cy, R - 7, 0x3186);
+
+  // marcas: horas (traco) e minutos (pontinho)
+  for (int i = 0; i < 60; i++) {
+    float a = i * 6 * 0.0174533f;
+    float sx = sinf(a), sy = -cosf(a);
+    if (i % 5 == 0) {
+      int r1 = R - 13, r2 = R - 4;
+      cv.drawLine(cx + (int)(sx * r1), cy + (int)(sy * r1),
+                  cx + (int)(sx * r2), cy + (int)(sy * r2), TFT_CYAN);
+      cv.drawLine(cx + (int)(sx * r1) + 1, cy + (int)(sy * r1),
+                  cx + (int)(sx * r2) + 1, cy + (int)(sy * r2), TFT_CYAN);
+    } else {
+      cv.fillCircle(cx + (int)(sx * (R - 5)), cy + (int)(sy * (R - 5)), 1, 0x8410);
+    }
+  }
+
+  // numeros 12 / 3 / 6 / 9
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_center);
+  cv.drawString("12", cx, cy - R + 15);
+  cv.drawString("6", cx, cy + R - 14);
+  cv.drawString("3", cx + R - 13, cy);
+  cv.drawString("9", cx - R + 13, cy);
 
   if (ok) {
-    int h12 = ti.tm_hour % 12;
-    if (h12 == 0) h12 = 12;
-    char sh[4], sm[4], ss[4];
-    snprintf(sh, sizeof(sh), "%d", h12);
-    snprintf(sm, sizeof(sm), "%02d", ti.tm_min);
-    snprintf(ss, sizeof(ss), "%02d", ti.tm_sec);
-    const char *nv[3] = {sh, sm, ss};
-
-    for (int i = 0; i < 3; i++) {
-      String s = String(nv[i]);
-      if (curVal[i] == "") { curVal[i] = s; oldVal[i] = s; animT[i] = 0; }
-      else if (s != curVal[i]) { oldVal[i] = curVal[i]; curVal[i] = s; animT[i] = millis(); }
-      float p = (animT[i] == 0) ? 1.0f : (millis() - animT[i]) / (float)FLIP_MS;
-      if (p > 1.0f) p = 1.0f;
-      drawFlipCard(cx[i], cy, curVal[i].c_str(), oldVal[i].c_str(), p, TFT_WHITE);
-    }
-
-    const char *ampm = ti.tm_hour < 12 ? "AM" : "PM";
-    cv.setFont(&fonts::Font2);
-    cv.setTextColor(TFT_LIGHTGREY);
-    cv.setTextDatum(bottom_left);
-    cv.drawString(ampm, cx[0] + 4, cy + CARD_H - 4);
+    float angH = (ti.tm_hour % 12) * 30 + ti.tm_min * 0.5f;
+    float angM = ti.tm_min * 6 + ti.tm_sec * 0.1f;
+    float angS = ti.tm_sec * 6;
+    ponteiro(cx, cy, angH, R - 30, 9, 1, TFT_WHITE);   // hora (curto/grosso)
+    ponteiro(cx, cy, angM, R - 16, 11, 1, TFT_WHITE);  // minuto (longo)
+    ponteiro(cx, cy, angS, R - 12, 15, 0, TFT_RED);    // segundo (fino/vermelho)
+    cv.fillCircle(cx, cy, 3, TFT_RED);
+    cv.fillCircle(cx, cy, 1, TFT_WHITE);
 
     const char *dias[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sab"};
     char data[16];
     strftime(data, sizeof(data), "%d/%m/%Y", &ti);
     cv.setTextColor(TFT_CYAN);
     cv.setTextDatum(middle_center);
-    cv.drawString(String(dias[ti.tm_wday]) + "  " + data, 120, cy + CARD_H + 20);
+    cv.drawString(String(dias[ti.tm_wday]) + "  " + data, 120, 126);
   } else {
-    for (int i = 0; i < 3; i++) drawFlipCard(cx[i], cy, "--", "--", 1.0f, TFT_DARKGREY);
-    cv.setFont(&fonts::Font2);
+    cv.fillCircle(cx, cy, 3, TFT_DARKGREY);
     cv.setTextColor(TFT_DARKGREY);
     cv.setTextDatum(middle_center);
-    cv.drawString("abra o Sentinela p/ ajustar a hora", 120, cy + CARD_H + 20);
+    cv.drawString("abra o Sentinela p/ ajustar", 120, 126);
   }
-  cv.setFont(&fonts::Font2);
   cv.setTextDatum(top_left);
-  cv.pushSprite(0, 0);
+  flushTela();
 }
 
 void setup() {
@@ -1943,6 +1963,12 @@ void setup() {
   cv.setColorDepth(16);
   cv.createSprite(240, 135);
   cv.setFont(&fonts::Font2);
+
+#ifdef TELA_EXTERNA
+  telaExt.init();
+  telaExt.setRotation(1);          // 320x240 deitada
+  telaExt.fillScreen(TFT_BLACK);
+#endif
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
