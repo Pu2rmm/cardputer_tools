@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cmath>
+#include "splash_img.h"
 
 // ---------------------------------------------------------------------
 // Estado global
@@ -1953,6 +1954,60 @@ void desenharDescanso() {
   flushTela();
 }
 
+// --- apresentacao inicial (boot splash com imagem de fundo) ---
+// se as cores da imagem sairem estranhas, troque true por false abaixo
+#define SPLASH_SWAP true
+
+// texto com contorno preto p/ ficar legivel sobre a imagem
+void textoContorno(const char *s, int x, int y, uint16_t cor, const lgfx::IFont *fnt) {
+  cv.setFont(fnt);
+  cv.setTextDatum(middle_center);
+  cv.setTextColor(TFT_BLACK);
+  for (int dx = -2; dx <= 2; dx++)
+    for (int dy = -1; dy <= 1; dy++)
+      if (dx || dy) cv.drawString(s, x + dx, y + dy);
+  cv.setTextColor(cor);
+  cv.drawString(s, x, y);
+}
+
+void splashInicial() {
+  const char *titulo = "Hand Tools";
+  int n = strlen(titulo);
+  char buf[20];
+
+  cv.setSwapBytes(SPLASH_SWAP);
+
+  // 1) texto surge letra por letra sobre a imagem
+  for (int i = 1; i <= n; i++) {
+    cv.pushImage(0, 0, 240, 135, splashImg);
+    strncpy(buf, titulo, i);
+    buf[i] = 0;
+    textoContorno(buf, 120, 26, TFT_CYAN, &fonts::Font4);
+    flushTela();
+    if (buf[i - 1] != ' ') M5Cardputer.Speaker.tone(1600, 7);
+    delay(75);
+  }
+  delay(200);
+
+  // 2) pulso de brilho no titulo + indicativo embaixo
+  for (int p = 0; p < 20; p++) {
+    cv.pushImage(0, 0, 240, 135, splashImg);
+    int g = 150 + (int)(100 * sinf(p * 0.45f));
+    textoContorno(titulo, 120, 26, cv.color565(0, g, 255), &fonts::Font4);
+    textoContorno("PU2RMM", 120, 122, 0xFD20, &fonts::Font2);
+    flushTela();
+    delay(45);
+  }
+
+  cv.setSwapBytes(false);
+  cv.setTextDatum(top_left);
+
+  M5Cardputer.Speaker.tone(1200, 80);
+  delay(110);
+  M5Cardputer.Speaker.tone(1800, 130);
+  delay(500);
+}
+
 void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
@@ -1969,6 +2024,8 @@ void setup() {
   telaExt.setRotation(1);          // 320x240 deitada
   telaExt.fillScreen(TFT_BLACK);
 #endif
+
+  splashInicial();
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
