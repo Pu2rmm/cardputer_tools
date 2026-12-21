@@ -6,3 +6,6 @@
 .vscode/ipch
 *.bin
 *.elf
+
+# Segredo do Telegram
+src/secrets.h

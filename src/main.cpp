@@ -29,12 +29,15 @@
 #include <cstring>
 #include <cmath>
 #include "splash_img.h"
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+#include "secrets.h"
 
 // ---------------------------------------------------------------------
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, TELEGRAM };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -108,8 +111,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW"};
-static const int MENU_N = 6;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Telegram"};
+static const int MENU_N = 7;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -1502,7 +1505,10 @@ void chOnRecv(const uint8_t *mac, const uint8_t *data, int len) {
   chH = nx;
 }
 
-void chEntrar() {
+// liga o ESP-NOW para escutar mensagens em segundo plano (idempotente)
+// usado tanto no menu/descanso quanto no chat
+void espNowLigar() {
+  if (chIniciado) return;
   esp_wifi_set_promiscuous(false);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -1513,9 +1519,7 @@ void chEntrar() {
   WiFi.macAddress(mac);
   chMeuId = idMac(mac);
 
-  chHist.clear();
-  chInput = "";
-  chT = chH;
+  chT = chH;   // descarta o que estava pendente no buffer
 
   if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(chOnRecv);
@@ -1529,10 +1533,20 @@ void chEntrar() {
   }
 }
 
-void chSair() {
+void espNowDesligar() {
   if (!chIniciado) return;
   esp_now_deinit();
   chIniciado = false;
+}
+
+// entrar na TELA do chat (o ESP-NOW ja fica ligado por baixo, no menu)
+void chEntrar() {
+  espNowLigar();
+  chInput = "";
+}
+
+// sair da tela do chat: o ESP-NOW CONTINUA ligado (o menu tambem escuta)
+void chSair() {
 }
 
 void chProcessar() {
@@ -1608,6 +1622,187 @@ void chDesenhar() {
   cv.setTextColor(TFT_WHITE);
   cv.setTextDatum(middle_left);
   String vis = chInput;
+  if ((millis() / 500) % 2) vis += "_";
+  cv.drawString(cortar(vis, 228), 6, 122);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
+//  TELEGRAM (bot via internet; usa o WiFi salvo no Sentinela)
+// =====================================================================
+static WiFiClientSecure tgCliente;
+static UniversalTelegramBot tgBot(TG_TOKEN, tgCliente);
+static std::vector<ChLinha> tgHist;      // reaproveita o struct ChLinha do chat
+static String tgInput = "";
+static String tgChatId = "";
+static bool tgWifiOk = false;
+// estados: 0=conectando 1=pronto 2=sem wifi salvo 3=sem token 4=sem conexao
+static int tgEstado = 0;
+static uint32_t tgUltPoll = 0;
+static const uint32_t TG_POLL_MS = 1500;
+static uint32_t tgBeep = 0;
+
+void tgEntrar() {
+  tgHist.clear();
+  tgInput = "";
+  tgWifiOk = false;
+
+  // token configurado?
+  if (String(TG_TOKEN) == "COLE_AQUI_O_TOKEN_DO_BOTFATHER" || strlen(TG_TOKEN) < 10) {
+    tgEstado = 3;
+    return;
+  }
+
+  // credenciais de WiFi salvas pelo Sentinela
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (!ss.length()) { tgEstado = 2; return; }
+
+  // chat_id lembrado de antes (ou o do secrets.h)
+  prefs.begin("tg", true);
+  tgChatId = prefs.getString("chatid", TG_CHAT_ID);
+  prefs.end();
+
+  // tela de "conectando" antes da espera (a conexao trava uns segundos)
+  tgEstado = 0;
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Conectando ao WiFi...", 120, 66);
+  cv.setTextDatum(top_left);
+  flushTela();
+
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ss.c_str(), pw.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(150);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    tgWifiOk = true;
+    tgCliente.setInsecure();     // nao valida certificado (simples p/ hobby)
+    tgBot.longPoll = 0;
+    tgUltPoll = 0;
+    tgEstado = 1;
+  } else {
+    tgEstado = 4;
+  }
+}
+
+void tgSair() {
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+  tgWifiOk = false;
+}
+
+void tgLoop() {
+  if (tgEstado != 1 || !tgWifiOk) return;
+  if (WiFi.status() != WL_CONNECTED) { tgEstado = 4; tgWifiOk = false; return; }
+  if (millis() - tgUltPoll < TG_POLL_MS) return;
+  tgUltPoll = millis();
+
+  int n = tgBot.getUpdates(tgBot.last_message_received + 1);
+  for (int i = 0; i < n; i++) {
+    String cid = tgBot.messages[i].chat_id;
+    String txt = tgBot.messages[i].text;
+    // aprende e guarda o chat_id de quem falou com o bot
+    if (cid.length() && cid != tgChatId) {
+      tgChatId = cid;
+      prefs.begin("tg", false);
+      prefs.putString("chatid", tgChatId);
+      prefs.end();
+    }
+    ChLinha l;
+    l.quem = tgBot.messages[i].from_name;
+    if (!l.quem.length()) l.quem = "msg";
+    l.txt = txt;
+    l.meu = false;
+    tgHist.push_back(l);
+    if (tgHist.size() > 40) tgHist.erase(tgHist.begin());
+    if (millis() - tgBeep > 400) { M5Cardputer.Speaker.tone(2200, 50); tgBeep = millis(); }
+  }
+}
+
+void tgEnviar() {
+  if (!tgInput.length() || tgEstado != 1) return;
+  if (!tgChatId.length()) {
+    ChLinha l; l.quem = "sistema"; l.txt = "mande /start ao bot pelo cel 1x"; l.meu = false;
+    tgHist.push_back(l);
+    tgInput = "";
+    return;
+  }
+  bool ok = tgBot.sendMessage(tgChatId, tgInput, "");
+  ChLinha l; l.quem = "voce"; l.txt = tgInput; l.meu = true;
+  tgHist.push_back(l);
+  if (!ok) { ChLinha e; e.quem = "sistema"; e.txt = "(falha ao enviar)"; e.meu = false; tgHist.push_back(e); }
+  if (tgHist.size() > 40) tgHist.erase(tgHist.begin());
+  tgInput = "";
+}
+
+void tgChar(char c) { if (c >= 32 && c < 127 && tgInput.length() < 180) tgInput += c; }
+void tgDel() { if (tgInput.length()) tgInput.remove(tgInput.length() - 1); }
+
+void tgDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Telegram", 4, 0);
+
+  uint16_t cst = TFT_RED;
+  const char *st = "sem conexao";
+  if (tgEstado == 1) { cst = TFT_GREEN; st = tgChatId.length() ? "online" : "online (sem destino)"; }
+  else if (tgEstado == 0) { cst = TFT_YELLOW; st = "conectando..."; }
+  else if (tgEstado == 2) { cst = TFT_RED; st = "sem WiFi salvo"; }
+  else if (tgEstado == 3) { cst = TFT_RED; st = "sem token"; }
+  cv.setTextColor(cst);
+  cv.setTextDatum(top_right);
+  cv.drawString(st, 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (tgEstado == 2) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Configure a rede no", 8, 44);
+    cv.drawString("Sentinela da Rede primeiro.", 8, 64);
+    flushTela();
+    return;
+  }
+  if (tgEstado == 3) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Edite o secrets.h e cole", 8, 44);
+    cv.drawString("o token do BotFather.", 8, 64);
+    flushTela();
+    return;
+  }
+
+  const int y0 = 20, lh = 17, maxl = 5;
+  int total = tgHist.size();
+  int ini = total > maxl ? total - maxl : 0;
+  int y = y0;
+  if (total == 0 && tgEstado == 1) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Digite e ENTER. 1a vez:", 4, y0 + 2);
+    cv.drawString("mande /start ao bot no cel.", 4, y0 + 18);
+  }
+  for (int i = ini; i < total; i++) {
+    const ChLinha &l = tgHist[i];
+    cv.setTextColor(l.meu ? TFT_GREENYELLOW : TFT_WHITE);
+    String pre = l.meu ? "voce: " : (l.quem + ": ");
+    cv.drawString(cortar(pre + l.txt, 234), 4, y);
+    y += lh;
+  }
+
+  cv.drawRect(2, 112, 236, 21, TFT_DARKGREY);
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_left);
+  String vis = tgInput;
   if ((millis() / 500) % 2) vis += "_";
   cv.drawString(cortar(vis, 228), 6, 122);
   cv.setTextDatum(top_left);
@@ -1714,6 +1909,20 @@ void iconeChat(int cx, int cy, float esc, bool on) {
     cv.fillCircle(fcx + k * (int)(7 * esc), py, d, COR_AREIA);
 }
 
+// icone do Telegram: aviaozinho de papel (duas asas em tons diferentes)
+void iconeTelegram(int cx, int cy, float esc, bool on) {
+  uint16_t clara = on ? TFT_CYAN : COR_ICONE_FRACO;
+  uint16_t escura = on ? 0x3D7F : COR_ICONE_FRACO;   // azul mais claro
+  int s = (int)(24 * esc);
+  if (s < 4) s = 4;
+  int px = cx + s,                 py = cy - (int)(s * 0.8f);   // bico (direita cima)
+  int t1x = cx - s,                t1y = cy - (int)(s * 0.1f);  // cauda (esquerda)
+  int t2x = cx - (int)(s * 0.3f),  t2y = cy + (int)(s * 0.7f);  // ponta de baixo
+  int mx = cx - (int)(s * 0.05f),  my = cy + (int)(s * 0.05f);  // dobra central
+  cv.fillTriangle(px, py, t1x, t1y, mx, my, clara);   // asa de cima
+  cv.fillTriangle(px, py, mx, my, t2x, t2y, escura);  // asa de baixo (dobra)
+}
+
 void menuDesenhar() {
   cv.fillSprite(TFT_BLACK);
   cv.fillRect(0, 0, 240, 16, 0x1082);
@@ -1756,7 +1965,8 @@ void menuDesenhar() {
       else if (i == 2) iconeEvilTwin(cx, cyc, ei, aceso);
       else if (i == 3) iconeTracker(cx, cyc, ei, aceso);
       else if (i == 4) iconeSentinela(cx, cyc, ei, aceso);
-      else iconeChat(cx, cyc, ei, aceso);
+      else if (i == 5) iconeChat(cx, cyc, ei, aceso);
+      else iconeTelegram(cx, cyc, ei, aceso);
     }
   }
 
@@ -1793,12 +2003,14 @@ void menuTeclado(char c) {
 }
 
 void abrir(int item) {
-  if (item == 0) { tela = RADAR; rdEntrar(); }
-  else if (item == 1) { tela = DEAUTH; dxEntrar(); }
-  else if (item == 2) { tela = ETWIN; etEntrar(); }
-  else if (item == 3) { tela = BTRACK; btEntrar(); }
-  else if (item == 4) { tela = SENT; snEntrar(); }
-  else { tela = CHAT; chEntrar(); }
+  // as ferramentas de WiFi precisam do radio livre, entao desligam o ESP-NOW
+  if (item == 0) { espNowDesligar(); tela = RADAR; rdEntrar(); }
+  else if (item == 1) { espNowDesligar(); tela = DEAUTH; dxEntrar(); }
+  else if (item == 2) { espNowDesligar(); tela = ETWIN; etEntrar(); }
+  else if (item == 3) { espNowDesligar(); tela = BTRACK; btEntrar(); }
+  else if (item == 4) { espNowDesligar(); tela = SENT; snEntrar(); }
+  else if (item == 5) { tela = CHAT; chEntrar(); }
+  else { espNowDesligar(); tela = TELEGRAM; tgEntrar(); }
 }
 
 void voltarMenu() {
@@ -1806,7 +2018,9 @@ void voltarMenu() {
   else if (tela == BTRACK) btSair();
   else if (tela == SENT) snSair();
   else if (tela == CHAT) chSair();
+  else if (tela == TELEGRAM) tgSair();
   tela = MENU;
+  espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
 }
 
 // =====================================================================
@@ -1828,6 +2042,7 @@ void tratarTeclado() {
   // DEL apaga texto no Sentinela (senha) e no Chat
   if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
   if (st.del && tela == CHAT) { chDel(); return; }
+  if (st.del && tela == TELEGRAM) { tgDel(); return; }
 
   // ENTER
   if (st.enter) {
@@ -1840,6 +2055,7 @@ void tratarTeclado() {
     }
     else if (tela == SENT) snEnter();
     else if (tela == CHAT) chEnviar();
+    else if (tela == TELEGRAM) tgEnviar();
     return;
   }
 
@@ -1848,6 +2064,11 @@ void tratarTeclado() {
     if (tela == CHAT) {
       if (c == '`') voltarMenu();
       else chChar(c);
+      continue;
+    }
+    if (tela == TELEGRAM) {
+      if (c == '`') voltarMenu();
+      else tgChar(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -2050,6 +2271,7 @@ void setup() {
   WiFi.setAutoReconnect(false);   // nada de reconexao automatica atrapalhando o scan
 
   ultimoInput = millis();
+  espNowLigar();   // ja comeca escutando o ESP-NOW no menu
 }
 
 void loop() {
@@ -2061,7 +2283,18 @@ void loop() {
   else if (tela == ETWIN) etLoop();
   else if (tela == BTRACK) btLoop();
   else if (tela == SENT) snLoop();
-  else if (tela == CHAT) chLoop();
+  else if (tela == TELEGRAM) tgLoop();
+
+  // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
+  if (chIniciado) {
+    bool chegou = (chT != chH);
+    chProcessar();
+    if (chegou && (descanso || tela != CHAT)) {
+      descanso = false;
+      if (tela != CHAT) { tela = CHAT; chInput = ""; }
+      ultimoInput = millis();
+    }
+  }
 
   // entra em descanso apos inatividade (as ferramentas continuam rodando por baixo)
   if (!descanso && millis() - ultimoInput > DESCANSO_MS) descanso = true;
@@ -2076,6 +2309,7 @@ void loop() {
     else if (tela == ETWIN) etDesenhar();
     else if (tela == BTRACK) btDesenhar();
     else if (tela == SENT) snDesenhar();
-    else chDesenhar();
+    else if (tela == CHAT) chDesenhar();
+    else tgDesenhar();
   }
 }
