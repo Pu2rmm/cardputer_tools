@@ -29,15 +29,12 @@
 #include <cstring>
 #include <cmath>
 #include "splash_img.h"
-#include <WiFiClientSecure.h>
-#include <UniversalTelegramBot.h>
-#include "secrets.h"
 
 // ---------------------------------------------------------------------
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, TELEGRAM, NETSCAN };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -111,8 +108,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Telegram", "Scanner de Rede"};
-static const int MENU_N = 8;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede"};
+static const int MENU_N = 7;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -1629,187 +1626,6 @@ void chDesenhar() {
 }
 
 // =====================================================================
-//  TELEGRAM (bot via internet; usa o WiFi salvo no Sentinela)
-// =====================================================================
-static WiFiClientSecure tgCliente;
-static UniversalTelegramBot tgBot(TG_TOKEN, tgCliente);
-static std::vector<ChLinha> tgHist;      // reaproveita o struct ChLinha do chat
-static String tgInput = "";
-static String tgChatId = "";
-static bool tgWifiOk = false;
-// estados: 0=conectando 1=pronto 2=sem wifi salvo 3=sem token 4=sem conexao
-static int tgEstado = 0;
-static uint32_t tgUltPoll = 0;
-static const uint32_t TG_POLL_MS = 1500;
-static uint32_t tgBeep = 0;
-
-void tgEntrar() {
-  tgHist.clear();
-  tgInput = "";
-  tgWifiOk = false;
-
-  // token configurado?
-  if (String(TG_TOKEN) == "COLE_AQUI_O_TOKEN_DO_BOTFATHER" || strlen(TG_TOKEN) < 10) {
-    tgEstado = 3;
-    return;
-  }
-
-  // credenciais de WiFi salvas pelo Sentinela
-  prefs.begin("cfg", true);
-  String ss = prefs.getString("ssid", "");
-  String pw = prefs.getString("pass", "");
-  prefs.end();
-  if (!ss.length()) { tgEstado = 2; return; }
-
-  // chat_id lembrado de antes (ou o do secrets.h)
-  prefs.begin("tg", true);
-  tgChatId = prefs.getString("chatid", TG_CHAT_ID);
-  prefs.end();
-
-  // tela de "conectando" antes da espera (a conexao trava uns segundos)
-  tgEstado = 0;
-  cv.fillSprite(TFT_BLACK);
-  cv.setFont(&fonts::Font2);
-  cv.setTextColor(TFT_YELLOW);
-  cv.setTextDatum(middle_center);
-  cv.drawString("Conectando ao WiFi...", 120, 66);
-  cv.setTextDatum(top_left);
-  flushTela();
-
-  esp_wifi_set_promiscuous(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ss.c_str(), pw.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(150);
-
-  if (WiFi.status() == WL_CONNECTED) {
-    tgWifiOk = true;
-    tgCliente.setInsecure();     // nao valida certificado (simples p/ hobby)
-    tgBot.longPoll = 0;
-    tgUltPoll = 0;
-    tgEstado = 1;
-  } else {
-    tgEstado = 4;
-  }
-}
-
-void tgSair() {
-  WiFi.disconnect(true);
-  delay(40);
-  WiFi.mode(WIFI_STA);
-  tgWifiOk = false;
-}
-
-void tgLoop() {
-  if (tgEstado != 1 || !tgWifiOk) return;
-  if (WiFi.status() != WL_CONNECTED) { tgEstado = 4; tgWifiOk = false; return; }
-  if (millis() - tgUltPoll < TG_POLL_MS) return;
-  tgUltPoll = millis();
-
-  int n = tgBot.getUpdates(tgBot.last_message_received + 1);
-  for (int i = 0; i < n; i++) {
-    String cid = tgBot.messages[i].chat_id;
-    String txt = tgBot.messages[i].text;
-    // aprende e guarda o chat_id de quem falou com o bot
-    if (cid.length() && cid != tgChatId) {
-      tgChatId = cid;
-      prefs.begin("tg", false);
-      prefs.putString("chatid", tgChatId);
-      prefs.end();
-    }
-    ChLinha l;
-    l.quem = tgBot.messages[i].from_name;
-    if (!l.quem.length()) l.quem = "msg";
-    l.txt = txt;
-    l.meu = false;
-    tgHist.push_back(l);
-    if (tgHist.size() > 40) tgHist.erase(tgHist.begin());
-    if (millis() - tgBeep > 400) { M5Cardputer.Speaker.tone(2200, 50); tgBeep = millis(); }
-  }
-}
-
-void tgEnviar() {
-  if (!tgInput.length() || tgEstado != 1) return;
-  if (!tgChatId.length()) {
-    ChLinha l; l.quem = "sistema"; l.txt = "mande /start ao bot pelo cel 1x"; l.meu = false;
-    tgHist.push_back(l);
-    tgInput = "";
-    return;
-  }
-  bool ok = tgBot.sendMessage(tgChatId, tgInput, "");
-  ChLinha l; l.quem = "voce"; l.txt = tgInput; l.meu = true;
-  tgHist.push_back(l);
-  if (!ok) { ChLinha e; e.quem = "sistema"; e.txt = "(falha ao enviar)"; e.meu = false; tgHist.push_back(e); }
-  if (tgHist.size() > 40) tgHist.erase(tgHist.begin());
-  tgInput = "";
-}
-
-void tgChar(char c) { if (c >= 32 && c < 127 && tgInput.length() < 180) tgInput += c; }
-void tgDel() { if (tgInput.length()) tgInput.remove(tgInput.length() - 1); }
-
-void tgDesenhar() {
-  cv.fillSprite(TFT_BLACK);
-  cv.fillRect(0, 0, 240, 16, 0x1082);
-  cv.setTextColor(TFT_CYAN);
-  cv.setTextDatum(top_left);
-  cv.drawString("Telegram", 4, 0);
-
-  uint16_t cst = TFT_RED;
-  const char *st = "sem conexao";
-  if (tgEstado == 1) { cst = TFT_GREEN; st = tgChatId.length() ? "online" : "online (sem destino)"; }
-  else if (tgEstado == 0) { cst = TFT_YELLOW; st = "conectando..."; }
-  else if (tgEstado == 2) { cst = TFT_RED; st = "sem WiFi salvo"; }
-  else if (tgEstado == 3) { cst = TFT_RED; st = "sem token"; }
-  cv.setTextColor(cst);
-  cv.setTextDatum(top_right);
-  cv.drawString(st, 196, 0);
-  desenharBateria();
-  mostrarRot();
-  cv.setTextDatum(top_left);
-
-  if (tgEstado == 2) {
-    cv.setTextColor(TFT_ORANGE);
-    cv.drawString("Configure a rede no", 8, 44);
-    cv.drawString("Sentinela da Rede primeiro.", 8, 64);
-    flushTela();
-    return;
-  }
-  if (tgEstado == 3) {
-    cv.setTextColor(TFT_ORANGE);
-    cv.drawString("Edite o secrets.h e cole", 8, 44);
-    cv.drawString("o token do BotFather.", 8, 64);
-    flushTela();
-    return;
-  }
-
-  const int y0 = 20, lh = 17, maxl = 5;
-  int total = tgHist.size();
-  int ini = total > maxl ? total - maxl : 0;
-  int y = y0;
-  if (total == 0 && tgEstado == 1) {
-    cv.setTextColor(TFT_DARKGREY);
-    cv.drawString("Digite e ENTER. 1a vez:", 4, y0 + 2);
-    cv.drawString("mande /start ao bot no cel.", 4, y0 + 18);
-  }
-  for (int i = ini; i < total; i++) {
-    const ChLinha &l = tgHist[i];
-    cv.setTextColor(l.meu ? TFT_GREENYELLOW : TFT_WHITE);
-    String pre = l.meu ? "voce: " : (l.quem + ": ");
-    cv.drawString(cortar(pre + l.txt, 234), 4, y);
-    y += lh;
-  }
-
-  cv.drawRect(2, 112, 236, 21, TFT_DARKGREY);
-  cv.setTextColor(TFT_WHITE);
-  cv.setTextDatum(middle_left);
-  String vis = tgInput;
-  if ((millis() / 500) % 2) vis += "_";
-  cv.drawString(cortar(vis, 228), 6, 122);
-  cv.setTextDatum(top_left);
-  flushTela();
-}
-
-// =====================================================================
 //  SCANNER DE REDE (host discovery + port scan + service fingerprint)
 //  Usa o WiFi salvo no Sentinela; varre somente a SUA rede.
 // =====================================================================
@@ -1838,7 +1654,82 @@ struct NsPortaAberta { uint16_t porta; String svc; String banner; };
 static std::vector<NsPortaAberta> nsAbertas;
 static IPAddress nsAlvoIp;
 static String nsAlvoMac;
+static uint8_t nsAlvoMacB[6];
 static int nsPorIdx = 0;
+
+// --- Fingerprint: fabricante pelo OUI (3 primeiros bytes do MAC) ---
+struct OuiDef { uint8_t p[3]; const char *nome; };
+static const OuiDef OUIS[] = {
+  // Espressif (ESP32 - inclui os nossos Cardputers!)
+  {{0x24,0x0A,0xC4},"Espressif"},{{0x24,0x6F,0x28},"Espressif"},{{0x30,0xAE,0xA4},"Espressif"},
+  {{0x3C,0x61,0x05},"Espressif"},{{0x84,0xCC,0xA8},"Espressif"},{{0xA4,0xCF,0x12},"Espressif"},
+  {{0xB4,0xE6,0x2D},"Espressif"},{{0xCC,0x50,0xE3},"Espressif"},{{0xD8,0xA0,0x1D},"Espressif"},
+  {{0xEC,0xFA,0xBC},"Espressif"},{{0x7C,0x9E,0xBD},"Espressif"},{{0x48,0x3F,0xDA},"Espressif"},
+  // Raspberry Pi
+  {{0xB8,0x27,0xEB},"RaspberryPi"},{{0xDC,0xA6,0x32},"RaspberryPi"},{{0xE4,0x5F,0x01},"RaspberryPi"},
+  {{0x28,0xCD,0xC1},"RaspberryPi"},{{0x2C,0xCF,0x67},"RaspberryPi"},
+  // Apple
+  {{0x3C,0x07,0x54},"Apple"},{{0xA4,0x83,0xE7},"Apple"},{{0xF0,0x18,0x98},"Apple"},
+  {{0xDC,0xA9,0x04},"Apple"},{{0x00,0x1C,0xB3},"Apple"},{{0x68,0x96,0x7B},"Apple"},
+  {{0x90,0x84,0x0D},"Apple"},{{0xAC,0xBC,0x32},"Apple"},{{0xF4,0x1B,0xA1},"Apple"},{{0x88,0x66,0x5A},"Apple"},
+  // Samsung
+  {{0x00,0x16,0x6B},"Samsung"},{{0x34,0x23,0x87},"Samsung"},{{0x5C,0x0A,0x5B},"Samsung"},
+  {{0x78,0x1F,0xDB},"Samsung"},{{0x8C,0x77,0x12},"Samsung"},{{0xE8,0x50,0x8B},"Samsung"},
+  // Xiaomi
+  {{0x28,0x6C,0x07},"Xiaomi"},{{0x50,0x8F,0x4C},"Xiaomi"},{{0x64,0x09,0x80},"Xiaomi"},
+  {{0x78,0x11,0xDC},"Xiaomi"},{{0xF0,0xB4,0x29},"Xiaomi"},{{0x7C,0x49,0xEB},"Xiaomi"},
+  // Amazon
+  {{0x44,0x65,0x0D},"Amazon"},{{0xFC,0x65,0xDE},"Amazon"},{{0x68,0x37,0xE9},"Amazon"},
+  {{0x74,0xC2,0x46},"Amazon"},{{0xF0,0x81,0x73},"Amazon"},{{0xAC,0x63,0xBE},"Amazon"},
+  // Google / Nest
+  {{0x54,0x60,0x09},"Google"},{{0xF4,0xF5,0xD8},"Google"},{{0x48,0xD6,0xD5},"Google"},{{0x1C,0xF2,0x9A},"Google"},
+  // TP-Link
+  {{0x50,0xC7,0xBF},"TP-Link"},{{0x60,0x32,0xB1},"TP-Link"},{{0xA4,0x2B,0xB0},"TP-Link"},
+  {{0xEC,0x08,0x6B},"TP-Link"},{{0x54,0xAF,0x97},"TP-Link"},
+  // Intel
+  {{0x00,0x1E,0x67},"Intel"},{{0x3C,0xA9,0xF4},"Intel"},{{0x7C,0x7A,0x91},"Intel"},
+  {{0xA0,0x88,0xB4},"Intel"},{{0x94,0xE9,0x79},"Intel"},{{0x34,0xF3,0x9A},"Intel"},
+  // Huawei (roteadores comuns no Brasil)
+  {{0xBC,0x7F,0x7B},"Huawei"},{{0x00,0x56,0x6D},"Huawei"},
+};
+static const int N_OUIS = sizeof(OUIS) / sizeof(OUIS[0]);
+
+String nsVendor(const uint8_t *mac) {
+  if (mac[0] & 0x02) return "aleatorio";      // MAC randomizado (privacidade do celular)
+  for (int i = 0; i < N_OUIS; i++)
+    if (mac[0] == OUIS[i].p[0] && mac[1] == OUIS[i].p[1] && mac[2] == OUIS[i].p[2])
+      return OUIS[i].nome;
+  char h[9];
+  snprintf(h, sizeof(h), "%02X:%02X:%02X", mac[0], mac[1], mac[2]);
+  return String(h);
+}
+
+// --- adivinha o tipo do aparelho pelas portas abertas ---
+String nsTipo() {
+  bool p139 = false, p445 = false, p554 = false, p62078 = false;
+  bool p22 = false, p1883 = false, p3389 = false, p5900 = false, pWeb = false;
+  for (auto &p : nsAbertas) {
+    switch (p.porta) {
+      case 139: p139 = true; break;
+      case 445: p445 = true; break;
+      case 554: p554 = true; break;
+      case 62078: p62078 = true; break;
+      case 22: p22 = true; break;
+      case 1883: p1883 = true; break;
+      case 3389: p3389 = true; break;
+      case 5900: p5900 = true; break;
+      case 80: case 443: case 8080: case 8443: case 8888: pWeb = true; break;
+    }
+  }
+  if (p62078) return "iPhone/iPad";
+  if (p3389 || p445 || p139) return "PC/Windows";
+  if (p554) return "Camera IP";
+  if (p1883) return "IoT/MQTT";
+  if (p5900) return "VNC";
+  if (p22) return "Linux/SSH";
+  if (pWeb) return "Web/Roteador";
+  return "?";
+}
 
 void nsEntrar() {
   nsDisp.clear();
@@ -1941,6 +1832,7 @@ void nsIniciarPortas() {
   if (nsDisp.empty()) return;
   nsAlvoIp = nsDisp[nsSel].ip;
   const uint8_t *mc = nsDisp[nsSel].mac;
+  memcpy(nsAlvoMacB, mc, 6);
   char m[18];
   snprintf(m, sizeof(m), "%02X:%02X:%02X:%02X:%02X:%02X", mc[0], mc[1], mc[2], mc[3], mc[4], mc[5]);
   nsAlvoMac = m;
@@ -2049,11 +1941,10 @@ void nsDesenhar() {
       bool sel = (idx == nsSel);
       if (sel) cv.fillRect(0, y - 1, 240, lh, 0x2104);
       cv.setTextColor(sel ? TFT_WHITE : TFT_LIGHTGREY);
-      const uint8_t *mc = d.mac;
-      char ln[50];
-      snprintf(ln, sizeof(ln), "%d.%d.%d.%d  %02X:%02X:%02X",
-               d.ip[0], d.ip[1], d.ip[2], d.ip[3], mc[0], mc[1], mc[2]);
-      cv.drawString(ln, 4, y);
+      char ln[54];
+      snprintf(ln, sizeof(ln), "%d.%d.%d.%d  %s",
+               d.ip[0], d.ip[1], d.ip[2], d.ip[3], nsVendor(d.mac).c_str());
+      cv.drawString(cortar(String(ln), 234), 4, y);
     }
     cv.setTextColor(TFT_DARKGREY);
     cv.setTextDatum(bottom_center);
@@ -2075,7 +1966,12 @@ void nsDesenhar() {
   cv.drawString(pr, 236, 18);
   cv.setTextDatum(top_left);
 
-  const int y0 = 34, lh = 15, maxl = 5;
+  // fingerprint: fabricante (OUI) + tipo provavel (pelas portas)
+  cv.setTextColor(TFT_CYAN);
+  String fp = nsVendor(nsAlvoMacB) + "  |  " + nsTipo();
+  cv.drawString(cortar(fp, 234), 4, 32);
+
+  const int y0 = 47, lh = 15, maxl = 4;
   if (nsAbertas.empty()) {
     cv.setTextColor(TFT_DARKGREY);
     cv.drawString(nsPorIdx < NS_NPORTS ? "escaneando portas..." : "nenhuma porta aberta", 8, y0 + 4);
@@ -2202,20 +2098,6 @@ void iconeChat(int cx, int cy, float esc, bool on) {
     cv.fillCircle(fcx + k * (int)(7 * esc), py, d, COR_AREIA);
 }
 
-// icone do Telegram: aviaozinho de papel (duas asas em tons diferentes)
-void iconeTelegram(int cx, int cy, float esc, bool on) {
-  uint16_t clara = on ? TFT_CYAN : COR_ICONE_FRACO;
-  uint16_t escura = on ? 0x3D7F : COR_ICONE_FRACO;   // azul mais claro
-  int s = (int)(24 * esc);
-  if (s < 4) s = 4;
-  int px = cx + s,                 py = cy - (int)(s * 0.8f);   // bico (direita cima)
-  int t1x = cx - s,                t1y = cy - (int)(s * 0.1f);  // cauda (esquerda)
-  int t2x = cx - (int)(s * 0.3f),  t2y = cy + (int)(s * 0.7f);  // ponta de baixo
-  int mx = cx - (int)(s * 0.05f),  my = cy + (int)(s * 0.05f);  // dobra central
-  cv.fillTriangle(px, py, t1x, t1y, mx, my, clara);   // asa de cima
-  cv.fillTriangle(px, py, mx, my, t2x, t2y, escura);  // asa de baixo (dobra)
-}
-
 // icone do Scanner de Rede: uma lupa
 void iconeScanner(int cx, int cy, float esc, bool on) {
   uint16_t cor = on ? TFT_GREENYELLOW : COR_ICONE_FRACO;
@@ -2272,7 +2154,6 @@ void menuDesenhar() {
       else if (i == 3) iconeTracker(cx, cyc, ei, aceso);
       else if (i == 4) iconeSentinela(cx, cyc, ei, aceso);
       else if (i == 5) iconeChat(cx, cyc, ei, aceso);
-      else if (i == 6) iconeTelegram(cx, cyc, ei, aceso);
       else iconeScanner(cx, cyc, ei, aceso);
     }
   }
@@ -2317,7 +2198,6 @@ void abrir(int item) {
   else if (item == 3) { espNowDesligar(); tela = BTRACK; btEntrar(); }
   else if (item == 4) { espNowDesligar(); tela = SENT; snEntrar(); }
   else if (item == 5) { tela = CHAT; chEntrar(); }
-  else if (item == 6) { espNowDesligar(); tela = TELEGRAM; tgEntrar(); }
   else { espNowDesligar(); tela = NETSCAN; nsEntrar(); }
 }
 
@@ -2326,7 +2206,6 @@ void voltarMenu() {
   else if (tela == BTRACK) btSair();
   else if (tela == SENT) snSair();
   else if (tela == CHAT) chSair();
-  else if (tela == TELEGRAM) tgSair();
   else if (tela == NETSCAN) nsSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -2351,7 +2230,6 @@ void tratarTeclado() {
   // DEL apaga texto no Sentinela (senha) e no Chat
   if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
   if (st.del && tela == CHAT) { chDel(); return; }
-  if (st.del && tela == TELEGRAM) { tgDel(); return; }
 
   // ENTER
   if (st.enter) {
@@ -2364,7 +2242,6 @@ void tratarTeclado() {
     }
     else if (tela == SENT) snEnter();
     else if (tela == CHAT) chEnviar();
-    else if (tela == TELEGRAM) tgEnviar();
     else if (tela == NETSCAN) nsEnter();
     return;
   }
@@ -2374,11 +2251,6 @@ void tratarTeclado() {
     if (tela == CHAT) {
       if (c == '`') voltarMenu();
       else chChar(c);
-      continue;
-    }
-    if (tela == TELEGRAM) {
-      if (c == '`') voltarMenu();
-      else tgChar(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -2407,7 +2279,7 @@ void tratarTeclado() {
     else if (tela == BTRACK) btTeclado(c);
     else if (tela == SENT) snTeclado(c);
     else if (tela == NETSCAN) nsTeclado(c);
-    // CHAT e TELEGRAM ja tratados no inicio do laco
+    // CHAT ja tratado no inicio do laco
   }
 }
 
@@ -2594,7 +2466,6 @@ void loop() {
   else if (tela == ETWIN) etLoop();
   else if (tela == BTRACK) btLoop();
   else if (tela == SENT) snLoop();
-  else if (tela == TELEGRAM) tgLoop();
   else if (tela == NETSCAN) nsLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
@@ -2622,7 +2493,6 @@ void loop() {
     else if (tela == BTRACK) btDesenhar();
     else if (tela == SENT) snDesenhar();
     else if (tela == CHAT) chDesenhar();
-    else if (tela == TELEGRAM) tgDesenhar();
     else nsDesenhar();
   }
 }
