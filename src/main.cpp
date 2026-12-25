@@ -29,6 +29,7 @@
 #include <cstring>
 #include <cmath>
 #include "splash_img.h"
+#include "menu_bg.h"
 
 // ---------------------------------------------------------------------
 // Estado global
@@ -2111,8 +2112,30 @@ void iconeScanner(int cx, int cy, float esc, bool on) {
   for (int o = -1; o <= 1; o++) cv.drawLine(hx + o, hy, ex + o, ey, cor);
 }
 
+// cor neon da moldura de cada ferramenta (indice = item do menu)
+static const uint16_t corNeon[MENU_N] = {
+  0x07E0,  // Radar        - verde
+  0x3DFF,  // Deauth       - azul claro
+  0xFD20,  // Evil Twin    - laranja
+  0x05BF,  // Anti-Tracker - azul
+  0x05BF,  // Sentinela    - azul
+  0x07E0,  // Chat         - verde
+  0x3DFF,  // Scanner      - azul claro
+};
+
+// moldura octogonal estilo HUD (contorno em neon)
+void desenharOctagono(int cx, int cy, int r, uint16_t cor) {
+  int c = (int)(r * 0.4f);
+  int px[8] = {cx - r + c, cx + r - c, cx + r, cx + r, cx + r - c, cx - r + c, cx - r, cx - r};
+  int py[8] = {cy - r, cy - r, cy - r + c, cy + r - c, cy + r, cy + r, cy + r - c, cy - r + c};
+  for (int k = 0; k < 8; k++)
+    cv.drawLine(px[k], py[k], px[(k + 1) % 8], py[(k + 1) % 8], cor);
+}
+
 void menuDesenhar() {
-  cv.fillSprite(TFT_BLACK);
+  cv.setSwapBytes(true);
+  cv.pushImage(0, 0, 240, 135, menuBg);   // fundo HUD (circuito + globo)
+  cv.setSwapBytes(false);
   cv.fillRect(0, 0, 240, 16, 0x1082);
   cv.setTextColor(TFT_CYAN);
   cv.setTextDatum(top_left);
@@ -2141,11 +2164,12 @@ void menuDesenhar() {
       if (cx < -40 || cx > 280) continue;
 
       int boxR = (int)(30 * esc);
-      int rr = max(2, (int)(9 * esc));
-      cv.fillRoundRect(cx - boxR, cyc - boxR, 2 * boxR, 2 * boxR, rr, COR_AREIA);
-      cv.drawRoundRect(cx - boxR, cyc - boxR, 2 * boxR, 2 * boxR, rr, COR_MOSTARDA);
-      if (aceso)   // borda dupla reforca o selecionado
-        cv.drawRoundRect(cx - boxR + 1, cyc - boxR + 1, 2 * boxR - 2, 2 * boxR - 2, rr, COR_MOSTARDA);
+      uint16_t cor = corNeon[i];
+      uint16_t dim = (cor >> 1) & 0x7BEF;   // versao escura p/ simular brilho (halo)
+      desenharOctagono(cx, cyc, boxR, dim);
+      desenharOctagono(cx, cyc, boxR - 1, cor);
+      if (aceso)   // reforca o selecionado (borda neon mais grossa)
+        desenharOctagono(cx, cyc, boxR - 2, cor);
 
       float ei = esc * 0.76f;   // icone um pouco menor que a caixa
       if (i == 0) iconeRadar(cx, cyc, ei, aceso);
