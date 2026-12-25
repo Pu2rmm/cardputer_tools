@@ -16,6 +16,9 @@
 #include <lgfx/v1/platforms/esp32/Bus_SPI.hpp>
 #endif
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WebServer.h>
+#include <Update.h>
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
 #include "lwip/etharp.h"
@@ -35,7 +38,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, OTAUP };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -109,8 +112,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede"};
-static const int MENU_N = 7;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Atualizar (OTA)"};
+static const int MENU_N = 9;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -2000,6 +2003,395 @@ void nsDesenhar() {
 }
 
 // =====================================================================
+//  DNS RESOLVER (ativo) - dominio->IP (hostByName) e IP->nome (PTR)
+//  Usa o WiFi salvo no Sentinela.
+// =====================================================================
+enum DnEstado { DN_CONECTANDO, DN_PRONTO, DN_SEMWIFI, DN_ERRO };
+static DnEstado dnEstado = DN_CONECTANDO;
+struct DnLinha { String q; String r; bool ok; };
+static std::vector<DnLinha> dnHist;
+static String dnInput = "";
+static uint32_t dnConIni = 0;
+
+void dnEntrar() {
+  dnHist.clear();
+  dnInput = "";
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (!ss.length()) { dnEstado = DN_SEMWIFI; return; }
+  dnEstado = DN_CONECTANDO;
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Conectando ao WiFi...", 120, 66);
+  cv.setTextDatum(top_left);
+  flushTela();
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ss.c_str(), pw.c_str());
+  dnConIni = millis();
+}
+
+void dnSair() {
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+}
+
+static bool dnEhIp(const String &s) {
+  int pontos = 0;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '.') pontos++;
+    else if (c < '0' || c > '9') return false;
+  }
+  return pontos == 3;
+}
+
+// consulta PTR (reverso) via UDP ao servidor DNS
+String dnReverso(IPAddress ip) {
+  WiFiUDP udp;
+  IPAddress dns = WiFi.dnsIP();
+  if (dns == IPAddress(0, 0, 0, 0)) dns = IPAddress(8, 8, 8, 8);
+  if (!udp.begin(0)) return "";
+  uint8_t pkt[300];
+  int p = 0;
+  uint16_t id = millis() & 0xFFFF;
+  pkt[p++] = id >> 8; pkt[p++] = id & 0xFF;
+  pkt[p++] = 0x01; pkt[p++] = 0x00;    // flags: recursao desejada
+  pkt[p++] = 0; pkt[p++] = 1;          // QDCOUNT=1
+  pkt[p++] = 0; pkt[p++] = 0;
+  pkt[p++] = 0; pkt[p++] = 0;
+  pkt[p++] = 0; pkt[p++] = 0;
+  char nome[64];
+  snprintf(nome, sizeof(nome), "%u.%u.%u.%u.in-addr.arpa", ip[3], ip[2], ip[1], ip[0]);
+  int ini = 0;
+  for (int i = 0;; i++) {
+    if (nome[i] == '.' || nome[i] == 0) {
+      int len = i - ini;
+      pkt[p++] = len;
+      for (int j = ini; j < i; j++) pkt[p++] = nome[j];
+      ini = i + 1;
+      if (nome[i] == 0) break;
+    }
+  }
+  pkt[p++] = 0;                        // raiz
+  pkt[p++] = 0; pkt[p++] = 12;         // QTYPE=PTR
+  pkt[p++] = 0; pkt[p++] = 1;          // QCLASS=IN
+  udp.beginPacket(dns, 53);
+  udp.write(pkt, p);
+  udp.endPacket();
+
+  uint32_t t0 = millis();
+  while (millis() - t0 < 1800) {
+    int sz = udp.parsePacket();
+    if (sz > 0) {
+      uint8_t buf[300];
+      int n = udp.read(buf, sizeof(buf));
+      udp.stop();
+      if (n < 12) return "";
+      int off = 12;
+      while (off < n && buf[off] != 0) {         // pula a pergunta (qname)
+        if ((buf[off] & 0xC0) == 0xC0) { off += 2; goto depoisq; }
+        off += buf[off] + 1;
+      }
+      off++;                                     // byte 0 do fim do qname
+    depoisq:
+      off += 4;                                  // qtype + qclass
+      if (off + 2 > n) return "";
+      if ((buf[off] & 0xC0) == 0xC0) off += 2;   // nome do answer (ponteiro)
+      else { while (off < n && buf[off] != 0) off += buf[off] + 1; off++; }
+      if (off + 10 > n) return "";
+      uint16_t type = (buf[off] << 8) | buf[off + 1];
+      off += 8;                                  // type(2)+class(2)+ttl(4)
+      off += 2;                                  // rdlength
+      if (type != 12) return "";
+      String out;
+      int o = off, guard = 0;
+      while (o < n && buf[o] != 0 && guard++ < 40) {
+        if ((buf[o] & 0xC0) == 0xC0) { o = ((buf[o] & 0x3F) << 8) | buf[o + 1]; continue; }
+        int len = buf[o++];
+        for (int k = 0; k < len && o < n; k++) out += (char)buf[o++];
+        if (o < n && buf[o] != 0) out += ".";
+      }
+      return out;
+    }
+    delay(10);
+  }
+  udp.stop();
+  return "";
+}
+
+void dnResolver() {
+  String s = dnInput;
+  s.trim();
+  if (!s.length() || dnEstado != DN_PRONTO) return;
+  DnLinha l;
+  l.q = s;
+  if (dnEhIp(s)) {
+    IPAddress ip;
+    ip.fromString(s);
+    String nome = dnReverso(ip);
+    l.ok = nome.length() > 0;
+    l.r = l.ok ? nome : "sem PTR";
+  } else {
+    IPAddress ip;
+    if (WiFi.hostByName(s.c_str(), ip)) { l.ok = true; l.r = ip.toString(); }
+    else { l.ok = false; l.r = "nao resolvido"; }
+  }
+  dnHist.push_back(l);
+  if (dnHist.size() > 30) dnHist.erase(dnHist.begin());
+  M5Cardputer.Speaker.tone(l.ok ? 2000 : 900, 50);
+  dnInput = "";
+}
+
+void dnChar(char c) { if (c >= 32 && c < 127 && dnInput.length() < 60) dnInput += c; }
+void dnDel() { if (dnInput.length()) dnInput.remove(dnInput.length() - 1); }
+
+void dnLoop() {
+  if (dnEstado == DN_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) dnEstado = DN_PRONTO;
+    else if (millis() - dnConIni > 15000) dnEstado = DN_ERRO;
+  }
+}
+
+void dnDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("DNS Resolver", 4, 0);
+  uint16_t cst = TFT_RED;
+  const char *st = "sem conexao";
+  if (dnEstado == DN_PRONTO) { cst = TFT_GREEN; st = "online"; }
+  else if (dnEstado == DN_CONECTANDO) { cst = TFT_YELLOW; st = "conectando..."; }
+  else if (dnEstado == DN_SEMWIFI) { cst = TFT_RED; st = "sem WiFi salvo"; }
+  cv.setTextColor(cst);
+  cv.setTextDatum(top_right);
+  cv.drawString(st, 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (dnEstado == DN_SEMWIFI) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Conecte no Sentinela antes.", 8, 50);
+    flushTela();
+    return;
+  }
+  if (dnEstado == DN_ERRO) {
+    cv.setTextColor(TFT_RED);
+    cv.drawString("Falha ao conectar.", 8, 50);
+    flushTela();
+    return;
+  }
+
+  const int y0 = 20, lh = 15, maxl = 6;
+  int total = dnHist.size();
+  int ini = total > maxl ? total - maxl : 0;
+  int y = y0;
+  if (total == 0) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Digite dominio ou IP + ENTER", 4, y0 + 2);
+    cv.drawString("ex: google.com / 8.8.8.8", 4, y0 + 17);
+  }
+  for (int i = ini; i < total; i++) {
+    const DnLinha &l = dnHist[i];
+    cv.setTextColor(l.ok ? TFT_GREENYELLOW : TFT_RED);
+    cv.drawString(cortar(l.q + " -> " + l.r, 234), 4, y);
+    y += lh;
+  }
+
+  cv.drawRect(2, 112, 236, 21, TFT_DARKGREY);
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_left);
+  String vis = dnInput;
+  if ((millis() / 500) % 2) vis += "_";
+  cv.drawString(cortar(vis, 228), 6, 122);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
+//  ATUALIZAR (OTA) - grava firmware novo pela WiFi, via navegador
+//  Usa o WiFi salvo no Sentinela. Precisa de particao com OTA.
+// =====================================================================
+enum OtEstado { OT_CONECTANDO, OT_PRONTO, OT_SEMWIFI, OT_ERRO, OT_GRAVANDO, OT_OK, OT_FALHA };
+static OtEstado otEstado = OT_CONECTANDO;
+static WebServer otServer(80);
+static bool otServidorNo = false;
+static uint32_t otConIni = 0;
+static uint32_t otBytes = 0;
+
+static const char *OT_HTML =
+  "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+  "<title>Cardputer OTA</title></head>"
+  "<body style='font-family:sans-serif;background:#0a0f18;color:#cfe3ff;text-align:center;padding:24px'>"
+  "<h2>Cardputer Tools &mdash; OTA</h2>"
+  "<p>Escolha o <b>firmware.bin</b> e clique em Atualizar.</p>"
+  "<form method='POST' action='/update' enctype='multipart/form-data'>"
+  "<input type='file' name='fw' accept='.bin'><br><br>"
+  "<input type='submit' value='Atualizar' style='padding:10px 24px;font-size:16px'>"
+  "</form></body></html>";
+
+void otRotas() {
+  otServer.on("/", HTTP_GET, []() { otServer.send(200, "text/html", OT_HTML); });
+  otServer.on("/update", HTTP_POST,
+    []() {
+      otServer.send(200, "text/html",
+        Update.hasError() ? "<h3>FALHOU</h3>" : "<h3>OK! Reiniciando...</h3>");
+      delay(500);
+      if (!Update.hasError()) ESP.restart();
+    },
+    []() {
+      HTTPUpload &up = otServer.upload();
+      if (up.status == UPLOAD_FILE_START) {
+        otEstado = OT_GRAVANDO;
+        otBytes = 0;
+        Update.begin(UPDATE_SIZE_UNKNOWN);
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        Update.write(up.buf, up.currentSize);
+        otBytes += up.currentSize;
+      } else if (up.status == UPLOAD_FILE_END) {
+        otEstado = Update.end(true) ? OT_OK : OT_FALHA;
+      }
+    });
+}
+
+void otEntrar() {
+  otEstado = OT_CONECTANDO;
+  otServidorNo = false;
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (!ss.length()) { otEstado = OT_SEMWIFI; return; }
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Conectando ao WiFi...", 120, 66);
+  cv.setTextDatum(top_left);
+  flushTela();
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ss.c_str(), pw.c_str());
+  otConIni = millis();
+}
+
+void otSair() {
+  if (otServidorNo) { otServer.stop(); otServidorNo = false; }
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+}
+
+void otLoop() {
+  if (otEstado == OT_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) {
+      otRotas();
+      otServer.begin();
+      otServidorNo = true;
+      otEstado = OT_PRONTO;
+    } else if (millis() - otConIni > 15000) {
+      otEstado = OT_ERRO;
+    }
+  } else if (otServidorNo) {
+    otServer.handleClient();
+  }
+}
+
+void otDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Atualizar (OTA)", 4, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (otEstado == OT_SEMWIFI) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Sem WiFi salvo.", 8, 44);
+    cv.drawString("Conecte no Sentinela antes.", 8, 64);
+    flushTela();
+    return;
+  }
+  if (otEstado == OT_CONECTANDO) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Conectando...", 120, 66);
+    cv.setTextDatum(top_left);
+    flushTela();
+    return;
+  }
+  if (otEstado == OT_ERRO) {
+    cv.setTextColor(TFT_RED);
+    cv.drawString("Falha ao conectar.", 8, 50);
+    flushTela();
+    return;
+  }
+  if (otEstado == OT_OK) {
+    cv.setTextColor(TFT_GREEN);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Atualizado! Reiniciando...", 120, 66);
+    cv.setTextDatum(top_left);
+    flushTela();
+    return;
+  }
+  if (otEstado == OT_FALHA) {
+    cv.setTextColor(TFT_RED);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Falha na gravacao.", 120, 66);
+    cv.setTextDatum(top_left);
+    flushTela();
+    return;
+  }
+  if (otEstado == OT_GRAVANDO) {
+    cv.setTextColor(TFT_GREENYELLOW);
+    cv.setTextDatum(middle_center);
+    char b[32];
+    snprintf(b, sizeof(b), "Gravando... %u KB", (unsigned)(otBytes / 1024));
+    cv.drawString(b, 120, 66);
+    cv.setTextDatum(top_left);
+    flushTela();
+    return;
+  }
+
+  // OT_PRONTO
+  cv.setTextColor(TFT_GREEN);
+#ifdef TELA_EXTERNA
+  cv.drawString("Pronto  -  modelo ADV", 8, 26);
+#else
+  cv.drawString("Pronto  -  modelo v1.1", 8, 26);
+#endif
+  cv.setTextColor(TFT_WHITE);
+  cv.setFont(&fonts::Font4);
+  cv.setTextDatum(middle_center);
+  cv.drawString("http://" + WiFi.localIP().toString(), 120, 60);
+  cv.setFont(&fonts::Font2);
+  cv.setTextDatum(top_left);
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.drawString("Abra no navegador e envie", 8, 86);
+#ifdef TELA_EXTERNA
+  cv.setTextColor(0xFD20);
+  cv.drawString(".bin de: cardputer_adv", 8, 101);
+#else
+  cv.setTextColor(0x3DFF);
+  cv.drawString(".bin de: cardputer", 8, 101);
+#endif
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(bottom_center);
+  cv.drawString("`=sair", 120, 133);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -2112,6 +2504,30 @@ void iconeScanner(int cx, int cy, float esc, bool on) {
   for (int o = -1; o <= 1; o++) cv.drawLine(hx + o, hy, ex + o, ey, cor);
 }
 
+// icone do DNS Resolver: um globo com meridianos
+void iconeDns(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? TFT_CYAN : COR_ICONE_FRACO;
+  int r = (int)(20 * esc);
+  if (r < 4) r = 4;
+  cv.drawCircle(cx, cy, r, cor);
+  cv.drawLine(cx - r, cy, cx + r, cy, cor);               // equador
+  cv.drawEllipse(cx, cy, (int)(r * 0.45f), r, cor);       // meridiano central
+  cv.drawEllipse(cx, cy, r, (int)(r * 0.45f), cor);       // paralelo
+}
+
+// icone do OTA: seta para baixo entrando numa bandeja (download)
+void iconeOta(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? TFT_WHITE : COR_ICONE_FRACO;
+  int s = (int)(18 * esc);
+  if (s < 4) s = 4;
+  cv.drawLine(cx, cy - s, cx, cy + (int)(s * 0.3f), cor);          // haste
+  cv.drawLine(cx, cy + (int)(s * 0.3f), cx - (int)(s * 0.5f), cy - (int)(s * 0.2f), cor);  // seta esq
+  cv.drawLine(cx, cy + (int)(s * 0.3f), cx + (int)(s * 0.5f), cy - (int)(s * 0.2f), cor);  // seta dir
+  cv.drawLine(cx - s, cy + (int)(s * 0.6f), cx - s, cy + s, cor);  // bandeja esq
+  cv.drawLine(cx - s, cy + s, cx + s, cy + s, cor);                // base
+  cv.drawLine(cx + s, cy + (int)(s * 0.6f), cx + s, cy + s, cor);  // bandeja dir
+}
+
 // cor neon da moldura de cada ferramenta (indice = item do menu)
 static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Radar        - verde
@@ -2121,6 +2537,8 @@ static const uint16_t corNeon[MENU_N] = {
   0x05BF,  // Sentinela    - azul
   0x07E0,  // Chat         - verde
   0x3DFF,  // Scanner      - azul claro
+  0x07FF,  // DNS          - ciano
+  0xFFFF,  // OTA          - branco
 };
 
 // moldura octogonal estilo HUD (contorno em neon)
@@ -2178,7 +2596,9 @@ void menuDesenhar() {
       else if (i == 3) iconeTracker(cx, cyc, ei, aceso);
       else if (i == 4) iconeSentinela(cx, cyc, ei, aceso);
       else if (i == 5) iconeChat(cx, cyc, ei, aceso);
-      else iconeScanner(cx, cyc, ei, aceso);
+      else if (i == 6) iconeScanner(cx, cyc, ei, aceso);
+      else if (i == 7) iconeDns(cx, cyc, ei, aceso);
+      else iconeOta(cx, cyc, ei, aceso);
     }
   }
 
@@ -2222,7 +2642,9 @@ void abrir(int item) {
   else if (item == 3) { espNowDesligar(); tela = BTRACK; btEntrar(); }
   else if (item == 4) { espNowDesligar(); tela = SENT; snEntrar(); }
   else if (item == 5) { tela = CHAT; chEntrar(); }
-  else { espNowDesligar(); tela = NETSCAN; nsEntrar(); }
+  else if (item == 6) { espNowDesligar(); tela = NETSCAN; nsEntrar(); }
+  else if (item == 7) { espNowDesligar(); tela = DNSR; dnEntrar(); }
+  else { espNowDesligar(); tela = OTAUP; otEntrar(); }
 }
 
 void voltarMenu() {
@@ -2231,6 +2653,8 @@ void voltarMenu() {
   else if (tela == SENT) snSair();
   else if (tela == CHAT) chSair();
   else if (tela == NETSCAN) nsSair();
+  else if (tela == DNSR) dnSair();
+  else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
 }
@@ -2254,6 +2678,7 @@ void tratarTeclado() {
   // DEL apaga texto no Sentinela (senha) e no Chat
   if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
   if (st.del && tela == CHAT) { chDel(); return; }
+  if (st.del && tela == DNSR) { dnDel(); return; }
 
   // ENTER
   if (st.enter) {
@@ -2267,6 +2692,7 @@ void tratarTeclado() {
     else if (tela == SENT) snEnter();
     else if (tela == CHAT) chEnviar();
     else if (tela == NETSCAN) nsEnter();
+    else if (tela == DNSR) dnResolver();
     return;
   }
 
@@ -2275,6 +2701,11 @@ void tratarTeclado() {
     if (tela == CHAT) {
       if (c == '`') voltarMenu();
       else chChar(c);
+      continue;
+    }
+    if (tela == DNSR) {
+      if (c == '`') voltarMenu();
+      else dnChar(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -2491,6 +2922,8 @@ void loop() {
   else if (tela == BTRACK) btLoop();
   else if (tela == SENT) snLoop();
   else if (tela == NETSCAN) nsLoop();
+  else if (tela == DNSR) dnLoop();
+  else if (tela == OTAUP) otLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
   if (chIniciado) {
@@ -2517,6 +2950,8 @@ void loop() {
     else if (tela == BTRACK) btDesenhar();
     else if (tela == SENT) snDesenhar();
     else if (tela == CHAT) chDesenhar();
-    else nsDesenhar();
+    else if (tela == NETSCAN) nsDesenhar();
+    else if (tela == DNSR) dnDesenhar();
+    else otDesenhar();
   }
 }
