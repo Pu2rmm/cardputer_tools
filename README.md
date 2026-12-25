@@ -11,6 +11,10 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 ![esp32](https://img.shields.io/badge/chip-ESP32--S3-informational)
 ![licença](https://img.shields.io/badge/licença-MIT-green)
 
+<br>
+
+<img src="docs/menu.jpg" width="440" alt="Menu Cardputer Tools rodando na tela externa do ADV">
+
 </div>
 
 ---
@@ -93,10 +97,11 @@ Depois da primeira gravação pelo cabo, as próximas vão pela WiFi:
 
 ## 📷 Capturas
 
-<!-- Coloque suas fotos na pasta docs/ e ajuste os nomes abaixo -->
-| Menu | Scanner de Rede | OTA |
-|------|-----------------|-----|
-| ![menu](docs/menu.jpg) | ![scanner](docs/scanner.jpg) | ![ota](docs/ota.jpg) |
+| DNS Resolver | Atualização OTA |
+|:---:|:---:|
+| ![DNS Resolver](docs/dns.jpg) | ![OTA](docs/ota.jpg) |
+| **Anti-Tracker BLE** | **Detector de Deauth** |
+| ![Anti-Tracker BLE](docs/tracker.jpg) | ![Detector de Deauth](docs/deauth.jpg) |
 
 ## 📝 Licença
 
