@@ -37,7 +37,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, TELEGRAM };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, TELEGRAM, NETSCAN };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -111,8 +111,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Telegram"};
-static const int MENU_N = 7;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Telegram", "Scanner de Rede"};
+static const int MENU_N = 8;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -1810,6 +1810,299 @@ void tgDesenhar() {
 }
 
 // =====================================================================
+//  SCANNER DE REDE (host discovery + port scan + service fingerprint)
+//  Usa o WiFi salvo no Sentinela; varre somente a SUA rede.
+// =====================================================================
+enum NsEstado { NS_CONECTANDO, NS_LISTA, NS_PORTAS, NS_SEMWIFI, NS_ERRO };
+static NsEstado nsEstado = NS_CONECTANDO;
+
+struct NsDisp { uint8_t mac[6]; IPAddress ip; };
+static std::vector<NsDisp> nsDisp;
+static int nsSel = 0, nsTopo = 0;
+static uint8_t nsB0, nsB1, nsB2, nsMeu;
+static uint32_t nsConIni = 0;
+static int nsSweepIdx = 1;
+static bool nsEnviando = true;
+static uint32_t nsEspAte = 0, nsProxCiclo = 0;
+static bool nsPausado = false;
+
+struct NsPortaDef { uint16_t porta; const char *svc; };
+static const NsPortaDef NS_PORTS[] = {
+  {21, "FTP"}, {22, "SSH"}, {23, "Telnet"}, {53, "DNS"}, {80, "HTTP"},
+  {110, "POP3"}, {139, "NetBIOS"}, {143, "IMAP"}, {443, "HTTPS"}, {445, "SMB"},
+  {554, "RTSP"}, {1883, "MQTT"}, {3389, "RDP"}, {5900, "VNC"}, {8080, "HTTP-alt"},
+  {8443, "HTTPS-alt"}, {8888, "HTTP-alt"}, {62078, "iDevice"}};
+static const int NS_NPORTS = sizeof(NS_PORTS) / sizeof(NS_PORTS[0]);
+
+struct NsPortaAberta { uint16_t porta; String svc; String banner; };
+static std::vector<NsPortaAberta> nsAbertas;
+static IPAddress nsAlvoIp;
+static String nsAlvoMac;
+static int nsPorIdx = 0;
+
+void nsEntrar() {
+  nsDisp.clear();
+  nsAbertas.clear();
+  nsSel = nsTopo = 0;
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (!ss.length()) { nsEstado = NS_SEMWIFI; return; }
+
+  nsEstado = NS_CONECTANDO;
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Conectando ao WiFi...", 120, 66);
+  cv.setTextDatum(top_left);
+  flushTela();
+
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ss.c_str(), pw.c_str());
+  nsConIni = millis();
+}
+
+void nsSair() {
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+}
+
+void nsRegistrar(ip4_addr_t *ipp, struct eth_addr *eth) {
+  uint8_t mac[6];
+  memcpy(mac, eth->addr, 6);
+  bool zero = true;
+  for (int i = 0; i < 6; i++) if (mac[i]) zero = false;
+  if (zero) return;
+  IPAddress ip(ip4_addr1(ipp), ip4_addr2(ipp), ip4_addr3(ipp), ip4_addr4(ipp));
+  for (auto &d : nsDisp)
+    if (memcmp(d.mac, mac, 6) == 0) { d.ip = ip; return; }
+  if (nsDisp.size() >= 40) return;
+  NsDisp d;
+  memcpy(d.mac, mac, 6);
+  d.ip = ip;
+  nsDisp.push_back(d);
+}
+
+void nsSweep() {
+  struct netif *nif = snStaNetif();
+  if (!nif) return;
+  if (nsPausado) {
+    if (millis() >= nsProxCiclo) { nsPausado = false; nsSweepIdx = 1; nsEnviando = true; }
+    return;
+  }
+  if (nsEnviando) {
+    for (int k = 0; k < 8 && nsSweepIdx <= 254; k++, nsSweepIdx++) {
+      if (nsSweepIdx == nsMeu) continue;
+      ip4_addr_t t;
+      IP4_ADDR(&t, nsB0, nsB1, nsB2, nsSweepIdx);
+      etharp_request(nif, &t);
+    }
+    nsEnviando = false;
+    nsEspAte = millis() + 250;
+    return;
+  }
+  if (millis() < nsEspAte) return;
+  for (int i = 0; i < 10; i++) {
+    ip4_addr_t *ipp; struct netif *n; struct eth_addr *eth;
+    if (etharp_get_entry(i, &ipp, &n, &eth)) nsRegistrar(ipp, eth);
+  }
+  if (nsSweepIdx > 254) { nsPausado = true; nsProxCiclo = millis() + 8000; }
+  else nsEnviando = true;
+}
+
+static bool nsEhHttp(uint16_t p) { return p == 80 || p == 8080 || p == 8888; }
+
+void nsPortaStep() {
+  if (nsPorIdx >= NS_NPORTS) return;    // ja terminou a varredura
+  uint16_t porta = NS_PORTS[nsPorIdx].porta;
+  WiFiClient c;
+  if (c.connect(nsAlvoIp, porta, 300)) {
+    NsPortaAberta pa;
+    pa.porta = porta;
+    pa.svc = NS_PORTS[nsPorIdx].svc;
+    c.setTimeout(250);                   // tenta pegar um banner leve
+    if (nsEhHttp(porta)) c.print("HEAD / HTTP/1.0\r\n\r\n");
+    String b = c.readStringUntil('\n');
+    b.trim();
+    if (b.length() > 40) b = b.substring(0, 40);
+    pa.banner = b;
+    nsAbertas.push_back(pa);
+    M5Cardputer.Speaker.tone(2000, 40);
+    c.stop();
+  }
+  nsPorIdx++;
+}
+
+void nsIniciarPortas() {
+  if (nsDisp.empty()) return;
+  nsAlvoIp = nsDisp[nsSel].ip;
+  const uint8_t *mc = nsDisp[nsSel].mac;
+  char m[18];
+  snprintf(m, sizeof(m), "%02X:%02X:%02X:%02X:%02X:%02X", mc[0], mc[1], mc[2], mc[3], mc[4], mc[5]);
+  nsAlvoMac = m;
+  nsAbertas.clear();
+  nsPorIdx = 0;
+  nsEstado = NS_PORTAS;
+}
+
+void nsEnter() {
+  if (nsEstado == NS_LISTA) nsIniciarPortas();
+  else if (nsEstado == NS_PORTAS) nsEstado = NS_LISTA;
+  else if (nsEstado == NS_ERRO) nsEntrar();
+}
+
+void nsTeclado(char c) {
+  if (nsEstado == NS_LISTA) {
+    if (c == ',' || c == ';') { if (nsSel > 0) nsSel--; }
+    else if (c == '/' || c == '.') { if (nsSel < (int)nsDisp.size() - 1) nsSel++; }
+    else if (c == 'r' || c == 'R') {
+      nsDisp.clear(); nsSel = nsTopo = 0;
+      nsSweepIdx = 1; nsEnviando = true; nsPausado = false;
+    }
+  } else if (nsEstado == NS_PORTAS) {
+    if (c == 'r' || c == 'R') { nsAbertas.clear(); nsPorIdx = 0; }
+  } else if (nsEstado == NS_ERRO) {
+    if (c == 'r' || c == 'R') nsEntrar();
+  }
+}
+
+void nsLoop() {
+  if (nsEstado == NS_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) {
+      IPAddress ip = WiFi.localIP();
+      nsB0 = ip[0]; nsB1 = ip[1]; nsB2 = ip[2]; nsMeu = ip[3];
+      nsDisp.clear();
+      nsSweepIdx = 1; nsEnviando = true; nsPausado = false;
+      nsEstado = NS_LISTA;
+    } else if (millis() - nsConIni > 15000) {
+      nsEstado = NS_ERRO;
+    }
+  } else if (nsEstado == NS_LISTA) {
+    nsSweep();
+  } else if (nsEstado == NS_PORTAS) {
+    nsPortaStep();
+  }
+}
+
+void nsDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Scanner de Rede", 4, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (nsEstado == NS_SEMWIFI) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Sem WiFi salvo.", 8, 44);
+    cv.drawString("Conecte no Sentinela antes.", 8, 64);
+    flushTela();
+    return;
+  }
+  if (nsEstado == NS_CONECTANDO) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.setTextDatum(middle_center);
+    cv.drawString("Conectando...", 120, 66);
+    cv.setTextDatum(top_left);
+    flushTela();
+    return;
+  }
+  if (nsEstado == NS_ERRO) {
+    cv.setTextColor(TFT_RED);
+    cv.drawString("Falha ao conectar.", 8, 44);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("R = tentar de novo", 8, 64);
+    flushTela();
+    return;
+  }
+
+  if (nsEstado == NS_LISTA) {
+    char cab[44];
+    snprintf(cab, sizeof(cab), "Rede %d.%d.%d.x  %d apar", nsB0, nsB1, nsB2, (int)nsDisp.size());
+    cv.setTextColor(TFT_GREEN);
+    cv.drawString(cab, 4, 18);
+    if (!nsPausado) {
+      cv.setTextColor(TFT_YELLOW);
+      cv.setTextDatum(top_right);
+      cv.drawString("varrendo...", 236, 18);
+      cv.setTextDatum(top_left);
+    }
+
+    const int y0 = 34, lh = 15, maxl = 5;
+    if (nsDisp.empty()) {
+      cv.setTextColor(TFT_DARKGREY);
+      cv.drawString("procurando aparelhos...", 8, y0 + 4);
+    }
+    if (nsSel < nsTopo) nsTopo = nsSel;
+    if (nsSel >= nsTopo + maxl) nsTopo = nsSel - maxl + 1;
+    for (int k = 0; k < maxl; k++) {
+      int idx = nsTopo + k;
+      if (idx >= (int)nsDisp.size()) break;
+      const NsDisp &d = nsDisp[idx];
+      int y = y0 + k * lh;
+      bool sel = (idx == nsSel);
+      if (sel) cv.fillRect(0, y - 1, 240, lh, 0x2104);
+      cv.setTextColor(sel ? TFT_WHITE : TFT_LIGHTGREY);
+      const uint8_t *mc = d.mac;
+      char ln[50];
+      snprintf(ln, sizeof(ln), "%d.%d.%d.%d  %02X:%02X:%02X",
+               d.ip[0], d.ip[1], d.ip[2], d.ip[3], mc[0], mc[1], mc[2]);
+      cv.drawString(ln, 4, y);
+    }
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextDatum(bottom_center);
+    cv.drawString("ENTER=portas  R=re-scan  `=sair", 120, 133);
+    cv.setTextDatum(top_left);
+    flushTela();
+    return;
+  }
+
+  // NS_PORTAS
+  char cab[40];
+  snprintf(cab, sizeof(cab), "Alvo %d.%d.%d.%d", nsAlvoIp[0], nsAlvoIp[1], nsAlvoIp[2], nsAlvoIp[3]);
+  cv.setTextColor(TFT_GREEN);
+  cv.drawString(cab, 4, 18);
+  cv.setTextDatum(top_right);
+  char pr[20];
+  if (nsPorIdx < NS_NPORTS) { cv.setTextColor(TFT_YELLOW); snprintf(pr, sizeof(pr), "%d/%d", nsPorIdx, NS_NPORTS); }
+  else { cv.setTextColor(TFT_DARKGREY); snprintf(pr, sizeof(pr), "fim (%d)", (int)nsAbertas.size()); }
+  cv.drawString(pr, 236, 18);
+  cv.setTextDatum(top_left);
+
+  const int y0 = 34, lh = 15, maxl = 5;
+  if (nsAbertas.empty()) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString(nsPorIdx < NS_NPORTS ? "escaneando portas..." : "nenhuma porta aberta", 8, y0 + 4);
+  }
+  int total = nsAbertas.size();
+  int ini = total > maxl ? total - maxl : 0;
+  for (int k = 0; k < maxl; k++) {
+    int idx = ini + k;
+    if (idx >= total) break;
+    const NsPortaAberta &p = nsAbertas[idx];
+    int y = y0 + k * lh;
+    cv.setTextColor(TFT_GREENYELLOW);
+    char ln[64];
+    if (p.banner.length())
+      snprintf(ln, sizeof(ln), "%u %s  %s", p.porta, p.svc.c_str(), p.banner.c_str());
+    else
+      snprintf(ln, sizeof(ln), "%u %s", p.porta, p.svc.c_str());
+    cv.drawString(cortar(String(ln), 234), 4, y);
+  }
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(bottom_center);
+  cv.drawString("`=volta  R=repetir", 120, 133);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -1923,6 +2216,19 @@ void iconeTelegram(int cx, int cy, float esc, bool on) {
   cv.fillTriangle(px, py, mx, my, t2x, t2y, escura);  // asa de baixo (dobra)
 }
 
+// icone do Scanner de Rede: uma lupa
+void iconeScanner(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? TFT_GREENYELLOW : COR_ICONE_FRACO;
+  int r = (int)(13 * esc);
+  if (r < 3) r = 3;
+  int ox = cx - (int)(5 * esc), oy = cy - (int)(5 * esc);
+  cv.drawCircle(ox, oy, r, cor);
+  cv.drawCircle(ox, oy, r - 1, cor);
+  int hx = ox + (int)(r * 0.7f), hy = oy + (int)(r * 0.7f);
+  int ex = cx + (int)(16 * esc), ey = cy + (int)(16 * esc);
+  for (int o = -1; o <= 1; o++) cv.drawLine(hx + o, hy, ex + o, ey, cor);
+}
+
 void menuDesenhar() {
   cv.fillSprite(TFT_BLACK);
   cv.fillRect(0, 0, 240, 16, 0x1082);
@@ -1966,7 +2272,8 @@ void menuDesenhar() {
       else if (i == 3) iconeTracker(cx, cyc, ei, aceso);
       else if (i == 4) iconeSentinela(cx, cyc, ei, aceso);
       else if (i == 5) iconeChat(cx, cyc, ei, aceso);
-      else iconeTelegram(cx, cyc, ei, aceso);
+      else if (i == 6) iconeTelegram(cx, cyc, ei, aceso);
+      else iconeScanner(cx, cyc, ei, aceso);
     }
   }
 
@@ -2010,7 +2317,8 @@ void abrir(int item) {
   else if (item == 3) { espNowDesligar(); tela = BTRACK; btEntrar(); }
   else if (item == 4) { espNowDesligar(); tela = SENT; snEntrar(); }
   else if (item == 5) { tela = CHAT; chEntrar(); }
-  else { espNowDesligar(); tela = TELEGRAM; tgEntrar(); }
+  else if (item == 6) { espNowDesligar(); tela = TELEGRAM; tgEntrar(); }
+  else { espNowDesligar(); tela = NETSCAN; nsEntrar(); }
 }
 
 void voltarMenu() {
@@ -2019,6 +2327,7 @@ void voltarMenu() {
   else if (tela == SENT) snSair();
   else if (tela == CHAT) chSair();
   else if (tela == TELEGRAM) tgSair();
+  else if (tela == NETSCAN) nsSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
 }
@@ -2056,6 +2365,7 @@ void tratarTeclado() {
     else if (tela == SENT) snEnter();
     else if (tela == CHAT) chEnviar();
     else if (tela == TELEGRAM) tgEnviar();
+    else if (tela == NETSCAN) nsEnter();
     return;
   }
 
@@ -2096,7 +2406,8 @@ void tratarTeclado() {
     else if (tela == ETWIN) etTeclado(c);
     else if (tela == BTRACK) btTeclado(c);
     else if (tela == SENT) snTeclado(c);
-    // CHAT ja tratado no inicio do laco
+    else if (tela == NETSCAN) nsTeclado(c);
+    // CHAT e TELEGRAM ja tratados no inicio do laco
   }
 }
 
@@ -2284,6 +2595,7 @@ void loop() {
   else if (tela == BTRACK) btLoop();
   else if (tela == SENT) snLoop();
   else if (tela == TELEGRAM) tgLoop();
+  else if (tela == NETSCAN) nsLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
   if (chIniciado) {
@@ -2310,6 +2622,7 @@ void loop() {
     else if (tela == BTRACK) btDesenhar();
     else if (tela == SENT) snDesenhar();
     else if (tela == CHAT) chDesenhar();
-    else tgDesenhar();
+    else if (tela == TELEGRAM) tgDesenhar();
+    else nsDesenhar();
   }
 }
