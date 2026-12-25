@@ -1,110 +1,107 @@
-# Cardputer Tools
+<div align="center">
 
-Conjunto de ferramentas **defensivas** de rede para o **M5Stack Cardputer**
-(ADV e v1.1), reunidas num menu em carrossel. Feito em C++ com PlatformIO e a
-biblioteca M5Cardputer.
+# 🛡️ Cardputer Tools
 
-> ⚠️ **Uso responsável.** Todas as ferramentas apenas **escutam** o ar, analisam
-> a própria rede ou conversam entre aparelhos do próprio dono: nenhuma envia
-> ataques, derruba dispositivos ou interfere em qualquer rede. Use somente na sua
-> própria rede ou com autorização do responsável. No Brasil, acessar ou atrapalhar
-> redes e dispositivos de terceiros sem autorização é crime (Lei 12.737/2012).
+**Canivete suíço de rede — defensivo — para o M5Stack Cardputer**
 
-## Ferramentas
+Um conjunto de ferramentas de segurança de rede que apenas **escutam, detectam e auditam**,
+reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 
-### 📡 Radar WiFi
-Analisador passivo de redes ao redor. Lista as redes por intensidade de sinal,
-com canal e tipo de segurança, aponta redes abertas/WEP e mostra um gráfico de
-ocupação dos canais com sugestão do melhor canal (1, 6 ou 11).
+![plataforma](https://img.shields.io/badge/plataforma-M5Stack%20Cardputer-blue)
+![esp32](https://img.shields.io/badge/chip-ESP32--S3-informational)
+![licença](https://img.shields.io/badge/licença-MIT-green)
 
-### 🛡️ Detector de Deauth
-Monitor de ataques de desautenticação (deauth/disassoc). Põe o rádio em modo
-monitor, varre os canais e conta os quadros que passam no ar, com taxa por
-segundo, gráfico por canal e lista dos alvos (com o nome da rede quando
-identificado). Alerta visual e sonoro quando há atividade.
+</div>
 
-### 👯 Detector de Evil Twin
-Procura redes falsas: agrupa os pontos de acesso pelo nome (SSID) e destaca os
-que aparecem com mais de um MAC. **Vermelho** quando as seguranças divergem
-(forte indício de rede gêmea maliciosa) e **amarelo** quando são vários MACs com
-a mesma segurança (normalmente repetidor/mesh).
+---
 
-### 🎯 Anti-Tracker BLE
-Escuta o Bluetooth e identifica rastreadores por perto (AirTag/Find My, Tile,
-SmartTag), mostrando tipo, sinal e há quanto tempo cada um aparece. Alerta
-quando um tracker persiste por muito tempo — possível sinal de que está seguindo
-você.
+> ⚠️ **Uso responsável.** Todas as ferramentas apenas **escutam** o ar, analisam a **sua
+> própria** rede ou conversam entre aparelhos do próprio dono. Nenhuma envia ataques, derruba
+> dispositivos ou interfere em rede nenhuma. Use somente na sua própria rede ou com autorização
+> do responsável. No Brasil, acessar ou atrapalhar redes e dispositivos de terceiros sem
+> autorização é crime (Lei 12.737/2012) — e radioamadores respondem também perante a Anatel.
 
-### 🏠 Sentinela da Rede
-Conecta na sua rede WiFi e mapeia os aparelhos conectados (IP e MAC) via ARP.
-Depois da varredura inicial, avisa com alerta e som sempre que um **aparelho
-novo** entra na rede. Ao conectar, também acerta o relógio do sistema pela
-internet e salva a rede para os próximos usos.
+---
 
-### 💬 Chat ESP-NOW
-Conversa direta entre dois (ou mais) Cardputers via ESP-NOW, **sem WiFi, sem
-roteador e sem internet** — só no rádio dos aparelhos. Mensagens em broadcast no
-mesmo canal; cada aparelho recebe um apelido curto derivado do seu MAC.
+## ✨ Destaques
 
-## Extras
+- **Foco defensivo / blue-team** — detecta ataques e mapeia a própria rede, sem nunca atacar.
+- **9 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
+- **Atualização OTA pela WiFi** (pelo navegador) — sem cabo e sem botão.
+- **Chat direto entre dois Cardputers** via ESP-NOW, sem internet.
+- **Descanso de tela** com relógio de ponteiros + abertura animada.
+- Roda no **Cardputer v1.1** e no **Cardputer ADV** (com a tela externa 320×240 do kit).
 
-- **Menu em carrossel infinito** com ícones coloridos em caixas estilo painel.
-- **Descanso de tela** após 30 s de inatividade: relógio *flip clock* (com
-  animação de pá caindo), hora/minuto/segundo, AM/PM e data. As ferramentas
-  continuam rodando por baixo e os alertas seguem funcionando.
-- O relógio não tem bateria de RTC; a hora é acertada por **NTP** quando o
-  Sentinela conecta, e nos próximos boots o aparelho reconecta sozinho para
-  atualizar.
+## 🧰 Ferramentas
 
-## Hardware
+| # | Ferramenta | O que faz |
+|---|------------|-----------|
+| 📡 | **Radar WiFi** | Lista as redes ao redor com sinal, canal e aponta o melhor canal. |
+| 🛡️ | **Detector de Deauth** | Em modo promíscuo, avisa quando há ataques de desautenticação por perto. |
+| 👥 | **Detector Evil Twin** | Identifica pontos de acesso falsos (redes "gêmeas" tentando se passar pela real). |
+| 🔵 | **Anti-Tracker BLE** | Varre o Bluetooth atrás de rastreadores (AirTag, Tile, SmartTag) próximos. |
+| 🏠 | **Sentinela da Rede** | Monitora quem está na sua rede (via ARP) e alerta quando aparece aparelho novo. |
+| 💬 | **Chat ESP-NOW** | Conversa direta entre dois Cardputers, sem WiFi nem internet. |
+| 🔍 | **Scanner de Rede** | Descobre os aparelhos da rede, escaneia portas, identifica serviço, fabricante (OUI) e tipo do dispositivo. |
+| 🌐 | **DNS Resolver** | Resolve domínio → IP e o reverso (IP → nome, via PTR). |
+| ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
 
-- M5Stack Cardputer ADV **ou** v1.1 (SoC ESP32-S3)
-- Cabo USB-C para gravação
-- O **Chat** precisa de pelo menos dois Cardputers rodando este firmware
+## 🖥️ Hardware
 
-### Módulos opcionais (ferramentas futuras)
-- **nRF24L01** — analisador de espectro 2,4 GHz
-- **CC1101** — monitor Sub-GHz (encaixa melhor no ADV, via Cap CC1101)
+- **M5Stack Cardputer** (StampS3 / ESP32-S3, teclado de 56 teclas, tela 240×135).
+- Opcional: **kit de tela externa do Cardputer ADV** (ST7789 320×240) — o sistema roda espelhado
+  nas duas telas no alvo `cardputer_adv`.
 
-## Como compilar e gravar
+## 🚀 Compilar e gravar
 
-1. Instale o [VS Code](https://code.visualstudio.com/) e a extensão **PlatformIO IDE**.
-2. Abra esta pasta no VS Code.
-3. Ajuste a porta em `platformio.ini` (`upload_port`), se necessário.
-4. Clique em **Build** (✓) e depois em **Upload** (→).
+Projeto em **PlatformIO** (VS Code). Dois alvos:
 
-> A primeira compilação baixa a plataforma ESP32 e as bibliotecas
-> (M5Cardputer e NimBLE), então pode demorar alguns minutos.
+| Alvo | Aparelho |
+|------|----------|
+| `cardputer` | Cardputer v1.1 (só a tela nativa) |
+| `cardputer_adv` | Cardputer ADV (com a tela externa do kit) |
 
-## Controles
+Bibliotecas (o PlatformIO baixa sozinho): `M5Cardputer`, `NimBLE-Arduino`.
+Partição: `default_8MB.csv` (com espaço de OTA).
 
-**Menu (carrossel infinito)**
+```bash
+# compilar e gravar pelo cabo (primeira vez)
+pio run -e cardputer -t upload          # v1.1
+pio run -e cardputer_adv -t upload      # ADV
+```
+
+## 📶 Atualização OTA (sem cabo)
+
+Depois da primeira gravação pelo cabo, as próximas vão pela WiFi:
+
+1. Compile (**Build**) o firmware no PlatformIO.
+2. No Cardputer, abra **Atualizar (OTA)** → ele conecta no WiFi e mostra `http://<IP>` e o modelo.
+3. No navegador (PC ou celular, mesma rede), abra o endereço, envie o **`firmware.bin`** da pasta
+   certa (`.pio/build/cardputer/` para o v1.1, `.pio/build/cardputer_adv/` para o ADV) e clique em
+   **Atualizar**. O aparelho grava e reinicia sozinho.
+
+> A rede do Scanner/Sentinela/DNS/OTA é a salva no **Sentinela da Rede** — configure-a lá uma vez.
+
+## ⌨️ Controles
+
 | Tecla | Ação |
-|------|------|
-| `,` / `/` | navegar entre as ferramentas (setas esquerda/direita) |
-| `Enter` | abrir a ferramenta |
+|-------|------|
+| `,` `/` (ou `;` `.`) | Girar o carrossel do menu (esquerda / direita) |
+| `ENTER` | Abrir a ferramenta / confirmar |
+| `` ` `` (crase) | Voltar ao menu |
+| `g` | Girar a tela (0–3) |
 
-**Em qualquer ferramenta**
-| Tecla | Ação |
-|------|------|
-| `` ` `` (esc) | voltar ao menu |
-| `g` | girar a tela (0 a 3) |
+## 📷 Capturas
 
-**Radar WiFi:** `;`/`.` navega · `Enter` detalhes · `r` escaneia · `a` auto-scan
+<!-- Coloque suas fotos na pasta docs/ e ajuste os nomes abaixo -->
+| Menu | Scanner de Rede | OTA |
+|------|-----------------|-----|
+| ![menu](docs/menu.jpg) | ![scanner](docs/scanner.jpg) | ![ota](docs/ota.jpg) |
 
-**Detector de Deauth:** `Tab` alterna gráfico/lista · `espaço` trava o canal ·
-`;`/`.` muda canal (travado) ou navega na lista · `r` zera · `s` som
+## 📝 Licença
 
-**Detector de Evil Twin:** `;`/`.` navega · `Enter` detalha os MACs · `r` escaneia
+MIT — veja o arquivo [LICENSE](LICENSE).
 
-**Anti-Tracker BLE:** `;`/`.` navega · `r` zera · `s` som
+## 👤 Autor
 
-**Sentinela da Rede:** escolha a rede (`;`/`.` + `Enter`), digite a senha
-(`Enter` conecta, `Del` apaga, `` ` `` cancela) · na vigilância: `;`/`.` navega ·
-`r` remapeia · `s` som
-
-**Chat ESP-NOW:** digite e `Enter` envia · `Del` apaga · `` ` `` volta ao menu
-
-## Licença
-
-MIT. Sinta-se livre para usar, modificar e compartilhar.
+Feito por **Rodrigo (PU2RMM)** — radioamador, Pariquera-Açu/SP 🇧🇷
