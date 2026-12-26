@@ -38,7 +38,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, OTAUP };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, OTAUP };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -112,8 +112,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Atualizar (OTA)"};
-static const int MENU_N = 9;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "Atualizar (OTA)"};
+static const int MENU_N = 10;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -2216,6 +2216,354 @@ void dnDesenhar() {
 }
 
 // =====================================================================
+//  TERMINAL - uma ferramenta com 3 abas (Shell / Serial / Telnet)
+//  TAB troca de aba. Etapa 1: Shell completo; Serial/Telnet em breve.
+// =====================================================================
+enum { ABA_SHELL = 0, ABA_SERIAL = 1, ABA_TELNET = 2 };
+static int termAba = ABA_SHELL;
+static std::vector<String> termOut;
+static String termIn = "";
+
+// --- aba Serial (UART) ---
+static bool serAtivo = false;
+static uint32_t serBaud = 115200;
+static std::vector<String> serOut;
+static String serLinha = "";
+static int serNL = 0;                         // 0=CRLF 1=LF 2=nenhum
+static const int SER_TX_PIN = 1;              // Grove G1
+static const int SER_RX_PIN = 2;              // Grove G2
+
+// --- aba Telnet ---
+static WiFiClient tnCli;
+static bool tnConectado = false;
+static std::vector<String> tnOut;
+static String tnLinha = "";
+static bool tnConectando = false;
+
+void termPrint(const String &s) {
+  termOut.push_back(s);
+  if (termOut.size() > 120) termOut.erase(termOut.begin());
+}
+
+void serPush(const String &s) {
+  serOut.push_back(s);
+  if (serOut.size() > 120) serOut.erase(serOut.begin());
+}
+
+void serIniciar() {
+  serOut.clear();
+  serLinha = "";
+  Serial1.begin(serBaud, SERIAL_8N1, SER_RX_PIN, SER_TX_PIN);
+  serAtivo = true;
+  serPush("[serial " + String(serBaud) + " 8N1  RX=G2 TX=G1]");
+}
+
+void serParar() {
+  if (serAtivo) { Serial1.end(); serAtivo = false; }
+}
+
+void tnPush(const String &s) {
+  tnOut.push_back(s);
+  if (tnOut.size() > 120) tnOut.erase(tnOut.begin());
+}
+
+void tnDesconectar() {
+  if (tnConectado || tnCli.connected()) { tnCli.stop(); }
+  tnConectado = false;
+}
+
+// conecta: aceita "host" (porta 23) ou "host:porta"
+void tnConectar(const String &alvo) {
+  if (WiFi.status() != WL_CONNECTED) {
+    prefs.begin("cfg", true);
+    String ss = prefs.getString("ssid", "");
+    String pw = prefs.getString("pass", "");
+    prefs.end();
+    if (!ss.length()) { tnPush("[sem WiFi salvo - use o Sentinela]"); return; }
+    tnPush("[conectando ao WiFi " + ss + "...]");
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ss.c_str(), pw.c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(150);
+    if (WiFi.status() != WL_CONNECTED) { tnPush("[falha no WiFi]"); return; }
+  }
+  String host = alvo;
+  int porta = 23;
+  int dp = alvo.indexOf(':');
+  if (dp > 0) { host = alvo.substring(0, dp); porta = alvo.substring(dp + 1).toInt(); }
+  host.trim();
+  if (!host.length()) { tnPush("[uso: host  ou  host:porta]"); return; }
+  tnPush("[conectando " + host + ":" + String(porta) + "...]");
+  tnDesconectar();
+  if (tnCli.connect(host.c_str(), porta, 6000)) {
+    tnConectado = true;
+    tnPush("[conectado]");
+  } else {
+    tnPush("[falhou]");
+  }
+}
+
+void termExec(const String &linha) {
+  String cmd = linha;
+  cmd.trim();
+  if (!cmd.length()) return;
+  String c = cmd;
+  c.toLowerCase();
+
+  if (c == "help" || c == "?" || c == "ajuda") {
+    termPrint("comandos:");
+    termPrint(" help, clear, info, mac, ver");
+    termPrint(" scan, conectar, ip, dns <host>");
+    termPrint(" reboot");
+  } else if (c == "clear" || c == "cls") {
+    termOut.clear();
+  } else if (c == "info" || c == "sysinfo") {
+    termPrint("Chip: ESP32-S3");
+    termPrint("Heap livre: " + String(ESP.getFreeHeap() / 1024) + " KB");
+    termPrint("Uptime: " + String(millis() / 1000) + " s");
+  } else if (c == "mac") {
+    termPrint("MAC: " + WiFi.macAddress());
+  } else if (c == "ver") {
+    termPrint("Cardputer Tools - shell");
+  } else if (c == "reboot") {
+    termPrint("reiniciando...");
+    delay(400);
+    ESP.restart();
+  } else if (c == "scan" || c == "redes") {
+    termPrint("escaneando...");
+    int n = WiFi.scanNetworks();
+    if (n <= 0) termPrint("nenhuma rede");
+    for (int i = 0; i < n && i < 10; i++)
+      termPrint(WiFi.SSID(i) + "  " + String(WiFi.RSSI(i)) + "dBm ch" + String(WiFi.channel(i)));
+    WiFi.scanDelete();
+  } else if (c == "conectar" || c == "wifi") {
+    prefs.begin("cfg", true);
+    String ss = prefs.getString("ssid", "");
+    String pw = prefs.getString("pass", "");
+    prefs.end();
+    if (!ss.length()) { termPrint("sem WiFi salvo (use o Sentinela)"); return; }
+    termPrint("conectando a " + ss + "...");
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ss.c_str(), pw.c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(150);
+    if (WiFi.status() == WL_CONNECTED) termPrint("conectado: " + WiFi.localIP().toString());
+    else termPrint("falhou");
+  } else if (c == "ip") {
+    if (WiFi.status() == WL_CONNECTED) {
+      termPrint("IP: " + WiFi.localIP().toString());
+      termPrint("GW: " + WiFi.gatewayIP().toString());
+    } else termPrint("sem conexao (use: conectar)");
+  } else if (c.startsWith("dns ")) {
+    if (WiFi.status() != WL_CONNECTED) { termPrint("conecte antes (conectar)"); return; }
+    String host = cmd.substring(4);
+    host.trim();
+    IPAddress ip;
+    if (WiFi.hostByName(host.c_str(), ip)) termPrint(host + " -> " + ip.toString());
+    else termPrint("nao resolvido");
+  } else {
+    termPrint("comando? digite help");
+  }
+}
+
+void termEntrar() {
+  termAba = ABA_SHELL;
+  termOut.clear();
+  termIn = "";
+  termPrint("Cardputer Shell");
+  termPrint("digite 'help' para os comandos");
+}
+
+void termSair() {
+  serParar();
+  tnDesconectar();
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+}
+
+void termTab() {
+  termAba = (termAba + 1) % 3;
+  if (termAba == ABA_SERIAL) serIniciar();
+  else if (serAtivo) serParar();
+}
+void termChar(char c) { if (c >= 32 && c < 127 && termIn.length() < 60) termIn += c; }
+void termDel() { if (termIn.length()) termIn.remove(termIn.length() - 1); }
+void termEnter() {
+  if (termAba == ABA_SHELL) {
+    termPrint("> " + termIn);
+    termExec(termIn);
+    termIn = "";
+  } else if (termAba == ABA_SERIAL) {
+    String l = termIn;
+    termIn = "";
+    if (l.startsWith("/")) {                 // comandos locais (nao vao pela serial)
+      String lc = l;
+      lc.toLowerCase();
+      if (lc.startsWith("/baud ")) { serBaud = l.substring(6).toInt(); serParar(); serIniciar(); }
+      else if (lc == "/clear") { serOut.clear(); }
+      else if (lc.startsWith("/nl ")) {
+        String m = lc.substring(4); m.trim();
+        serNL = (m == "lf") ? 1 : (m == "none" || m == "nenhum") ? 2 : 0;
+        serPush("[nl=" + m + "]");
+      } else serPush("[cmds: /baud <n>  /clear  /nl crlf|lf|none]");
+      return;
+    }
+    if (serAtivo) {
+      Serial1.print(l);
+      if (serNL == 0) Serial1.print("\r\n");
+      else if (serNL == 1) Serial1.print("\n");
+      serPush("> " + l);                     // eco local
+    }
+  } else if (termAba == ABA_TELNET) {
+    String l = termIn;
+    termIn = "";
+    if (l.startsWith("/")) {
+      String lc = l;
+      lc.toLowerCase();
+      if (lc == "/close" || lc == "/sair") { tnDesconectar(); tnPush("[desconectado]"); }
+      else if (lc == "/clear") { tnOut.clear(); }
+      else tnPush("[cmds: /close  /clear]");
+      return;
+    }
+    if (!tnConectado) {
+      tnConectar(l);                         // ainda nao conectado: a linha e o alvo
+    } else {
+      tnCli.print(l);
+      tnCli.print("\r\n");
+      tnPush("> " + l);
+    }
+  }
+}
+
+void termLoop() {
+  if (termAba == ABA_SERIAL && serAtivo) {
+    int guard = 0;
+    while (Serial1.available() && guard++ < 256) {
+      char ch = (char)Serial1.read();
+      if (ch == '\n') { serPush(serLinha); serLinha = ""; }
+      else if (ch != '\r') {
+        if (ch >= 32 || ch == '\t') serLinha += ch;
+        if (serLinha.length() > 200) { serPush(serLinha); serLinha = ""; }
+      }
+    }
+  } else if (termAba == ABA_TELNET && tnConectado) {
+    if (!tnCli.connected()) { tnConectado = false; tnPush("[conexao encerrada]"); return; }
+    int guard = 0;
+    while (tnCli.available() && guard++ < 512) {
+      int b = tnCli.read();
+      if (b < 0) break;
+      unsigned char ch = (unsigned char)b;
+      if (ch == 0xFF) {                        // IAC - negociacao Telnet
+        int cmd = tnCli.read();
+        if (cmd >= 251 && cmd <= 254) {        // WILL/WONT/DO/DONT + opcao
+          int opt = tnCli.read();
+          unsigned char resp[3] = {0xFF, 0, (unsigned char)opt};
+          if (cmd == 251) resp[1] = 254;       // WILL -> DONT (recusa)
+          else if (cmd == 253) resp[1] = 252;  // DO   -> WONT (recusa)
+          if (resp[1] && opt >= 0) tnCli.write(resp, 3);
+        }
+        continue;                              // ignora os demais comandos
+      }
+      if (ch == '\n') { tnPush(tnLinha); tnLinha = ""; }
+      else if (ch != '\r') {
+        if (ch >= 32) tnLinha += (char)ch;
+        if (tnLinha.length() > 200) { tnPush(tnLinha); tnLinha = ""; }
+      }
+    }
+  }
+}
+
+void termDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+
+  // barra de abas (largura cheia)
+  const char *abas[3] = {"Shell", "Serial", "Telnet"};
+  int tw = 80;
+  for (int i = 0; i < 3; i++) {
+    int x = i * tw;
+    if (i == termAba) { cv.fillRect(x, 0, tw, 16, 0x05A0); cv.setTextColor(TFT_BLACK); }
+    else { cv.fillRect(x, 0, tw, 16, 0x1082); cv.setTextColor(TFT_LIGHTGREY); }
+    cv.drawRect(x, 0, tw, 16, 0x0320);
+    cv.setTextDatum(middle_center);
+    cv.drawString(abas[i], x + tw / 2, 8);
+  }
+  cv.setTextDatum(top_left);
+
+  if (termAba == ABA_SHELL) {
+    const int y0 = 20, lh = 15, maxl = 6;
+    int total = termOut.size();
+    int ini = total > maxl ? total - maxl : 0;
+    int y = y0;
+    for (int i = ini; i < total; i++) {
+      cv.setTextColor(TFT_GREEN);
+      cv.drawString(cortar(termOut[i], 236), 2, y);
+      y += lh;
+    }
+    cv.drawRect(2, 112, 236, 20, 0x05A0);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    String vis = "> " + termIn;
+    if ((millis() / 500) % 2) vis += "_";
+    cv.drawString(cortar(vis, 228), 6, 122);
+    cv.setTextDatum(top_left);
+  } else if (termAba == ABA_SERIAL) {
+    cv.setTextColor(TFT_CYAN);
+    cv.drawString(String(serBaud) + " 8N1  RX=G2 TX=G1", 2, 18);
+    const int y0 = 33, lh = 14, maxl = 6;
+    int total = serOut.size();
+    int ini = total > maxl ? total - maxl : 0;
+    int y = y0;
+    for (int i = ini; i < total; i++) {
+      cv.setTextColor(TFT_GREEN);
+      cv.drawString(cortar(serOut[i], 236), 2, y);
+      y += lh;
+    }
+    if (serLinha.length() && y < 108) {
+      cv.setTextColor(0x5FE0);
+      cv.drawString(cortar(serLinha, 236), 2, y);
+    }
+    cv.drawRect(2, 112, 236, 20, 0x05A0);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    String vis = "> " + termIn;
+    if ((millis() / 500) % 2) vis += "_";
+    cv.drawString(cortar(vis, 228), 6, 122);
+    cv.setTextDatum(top_left);
+  } else {   // ABA_TELNET
+    cv.setTextColor(tnConectado ? TFT_GREEN : TFT_YELLOW);
+    cv.drawString(tnConectado ? "[conectado]  /close p/ sair" : "host ou host:porta + ENTER", 2, 18);
+    const int y0 = 33, lh = 14, maxl = 6;
+    int total = tnOut.size();
+    int ini = total > maxl ? total - maxl : 0;
+    int y = y0;
+    for (int i = ini; i < total; i++) {
+      cv.setTextColor(TFT_GREEN);
+      cv.drawString(cortar(tnOut[i], 236), 2, y);
+      y += lh;
+    }
+    if (tnLinha.length() && y < 108) {
+      cv.setTextColor(0x5FE0);
+      cv.drawString(cortar(tnLinha, 236), 2, y);
+    }
+    cv.drawRect(2, 112, 236, 20, 0x05A0);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    String vis = "> " + termIn;
+    if ((millis() / 500) % 2) vis += "_";
+    cv.drawString(cortar(vis, 228), 6, 122);
+    cv.setTextDatum(top_left);
+  }
+
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(bottom_center);
+  cv.drawString("TAB=aba   `=sair", 120, 133);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
 //  ATUALIZAR (OTA) - grava firmware novo pela WiFi, via navegador
 //  Usa o WiFi salvo no Sentinela. Precisa de particao com OTA.
 // =====================================================================
@@ -2528,6 +2876,18 @@ void iconeOta(int cx, int cy, float esc, bool on) {
   cv.drawLine(cx + s, cy + (int)(s * 0.6f), cx + s, cy + s, cor);  // bandeja dir
 }
 
+// icone do Terminal: um monitor com o prompt >_
+void iconeTerminal(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? TFT_GREEN : COR_ICONE_FRACO;
+  int w = (int)(24 * esc), h = (int)(18 * esc);
+  if (w < 5) w = 5;
+  cv.drawRect(cx - w, cy - h, 2 * w, 2 * h, cor);
+  int px = cx - w + (int)(7 * esc), py = cy;
+  cv.drawLine(px, py - (int)(6 * esc), px + (int)(6 * esc), py, cor);   // > topo
+  cv.drawLine(px + (int)(6 * esc), py, px, py + (int)(6 * esc), cor);   // > base
+  cv.drawLine(px + (int)(9 * esc), py + (int)(6 * esc), px + (int)(18 * esc), py + (int)(6 * esc), cor);  // cursor _
+}
+
 // cor neon da moldura de cada ferramenta (indice = item do menu)
 static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Radar        - verde
@@ -2538,6 +2898,7 @@ static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Chat         - verde
   0x3DFF,  // Scanner      - azul claro
   0x07FF,  // DNS          - ciano
+  0x07E0,  // Terminal     - verde
   0xFFFF,  // OTA          - branco
 };
 
@@ -2598,6 +2959,7 @@ void menuDesenhar() {
       else if (i == 5) iconeChat(cx, cyc, ei, aceso);
       else if (i == 6) iconeScanner(cx, cyc, ei, aceso);
       else if (i == 7) iconeDns(cx, cyc, ei, aceso);
+      else if (i == 8) iconeTerminal(cx, cyc, ei, aceso);
       else iconeOta(cx, cyc, ei, aceso);
     }
   }
@@ -2644,6 +3006,7 @@ void abrir(int item) {
   else if (item == 5) { tela = CHAT; chEntrar(); }
   else if (item == 6) { espNowDesligar(); tela = NETSCAN; nsEntrar(); }
   else if (item == 7) { espNowDesligar(); tela = DNSR; dnEntrar(); }
+  else if (item == 8) { espNowDesligar(); tela = TERM; termEntrar(); }
   else { espNowDesligar(); tela = OTAUP; otEntrar(); }
 }
 
@@ -2654,6 +3017,7 @@ void voltarMenu() {
   else if (tela == CHAT) chSair();
   else if (tela == NETSCAN) nsSair();
   else if (tela == DNSR) dnSair();
+  else if (tela == TERM) termSair();
   else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -2679,6 +3043,8 @@ void tratarTeclado() {
   if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
   if (st.del && tela == CHAT) { chDel(); return; }
   if (st.del && tela == DNSR) { dnDel(); return; }
+  if (st.del && tela == TERM) { termDel(); return; }
+  if (st.tab && tela == TERM) { termTab(); return; }
 
   // ENTER
   if (st.enter) {
@@ -2693,6 +3059,7 @@ void tratarTeclado() {
     else if (tela == CHAT) chEnviar();
     else if (tela == NETSCAN) nsEnter();
     else if (tela == DNSR) dnResolver();
+    else if (tela == TERM) termEnter();
     return;
   }
 
@@ -2706,6 +3073,11 @@ void tratarTeclado() {
     if (tela == DNSR) {
       if (c == '`') voltarMenu();
       else dnChar(c);
+      continue;
+    }
+    if (tela == TERM) {
+      if (c == '`') voltarMenu();
+      else termChar(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -2923,6 +3295,7 @@ void loop() {
   else if (tela == SENT) snLoop();
   else if (tela == NETSCAN) nsLoop();
   else if (tela == DNSR) dnLoop();
+  else if (tela == TERM) termLoop();
   else if (tela == OTAUP) otLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
@@ -2952,6 +3325,7 @@ void loop() {
     else if (tela == CHAT) chDesenhar();
     else if (tela == NETSCAN) nsDesenhar();
     else if (tela == DNSR) dnDesenhar();
+    else if (tela == TERM) termDesenhar();
     else otDesenhar();
   }
 }
