@@ -19,6 +19,7 @@
 #include <WiFiUdp.h>
 #include <WebServer.h>
 #include <Update.h>
+#include <qrcode.h>
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
 #include "lwip/etharp.h"
@@ -38,7 +39,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, OTAUP };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, OTAUP };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -112,8 +113,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "Atualizar (OTA)"};
-static const int MENU_N = 10;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Atualizar (OTA)"};
+static const int MENU_N = 11;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -2564,6 +2565,100 @@ void termDesenhar() {
 }
 
 // =====================================================================
+//  QR CODE - gera QR na tela a partir de texto/URL/WiFi
+// =====================================================================
+static bool qrPronto = false;
+static String qrInput = "";
+static String qrLabel = "";
+static QRCode qrcode;
+static uint8_t qrbuf[512];   // suficiente ate a versao 11 (precisa de 466 bytes)
+
+void qrGerar(const String &texto, const String &rotulo) {
+  for (uint8_t v = 2; v <= 11; v++) {
+    if (qrcode_initText(&qrcode, qrbuf, v, ECC_LOW, texto.c_str()) == 0) {
+      qrPronto = true;
+      qrLabel = rotulo;
+      return;
+    }
+  }
+  qrPronto = false;
+  qrLabel = "texto grande demais";
+}
+
+void qrEntrar() { qrInput = ""; qrLabel = ""; qrPronto = false; }
+void qrSair() {}
+void qrLoop() {}
+
+void qrChar(char c) { if (c >= 32 && c < 127 && qrInput.length() < 120) { qrInput += c; qrPronto = false; } }
+void qrDel() { if (qrInput.length()) { qrInput.remove(qrInput.length() - 1); qrPronto = false; } }
+
+void qrEnter() {
+  String t = qrInput;
+  t.trim();
+  if (t == "/wifi") {
+    prefs.begin("cfg", true);
+    String ss = prefs.getString("ssid", "");
+    String pw = prefs.getString("pass", "");
+    prefs.end();
+    if (!ss.length()) { qrLabel = "sem WiFi salvo (use o Sentinela)"; qrPronto = false; return; }
+    qrGerar("WIFI:T:WPA;S:" + ss + ";P:" + pw + ";;", "WiFi: " + ss);
+  } else if (t == "/repo") {
+    qrGerar("https://github.com/Pu2rmm/cardputer_tools", "github: cardputer_tools");
+  } else if (t.length()) {
+    qrGerar(t, t);
+  }
+}
+
+void qrDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("QR Code", 4, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (qrPronto) {
+    int sz = qrcode.size;
+    int esc = 108 / (sz + 4);
+    if (esc < 1) esc = 1;
+    int quiet = 2 * esc;
+    int total = sz * esc + 2 * quiet;
+    int ox = (240 - total) / 2;
+    int oy = 18 + (116 - total) / 2;
+    if (oy < 18) oy = 18;
+    cv.fillRect(ox, oy, total, total, TFT_WHITE);
+    for (int y = 0; y < sz; y++)
+      for (int x = 0; x < sz; x++)
+        if (qrcode_getModule(&qrcode, x, y))
+          cv.fillRect(ox + quiet + x * esc, oy + quiet + y * esc, esc, esc, TFT_BLACK);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(bottom_center);
+    cv.drawString(cortar(qrLabel, 236), 120, 133);
+    cv.setTextDatum(top_left);
+  } else {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Digite texto/URL + ENTER", 4, 24);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString("Atalhos:", 4, 46);
+    cv.setTextColor(TFT_GREEN);
+    cv.drawString("/wifi  -> QR da sua rede", 10, 62);
+    cv.drawString("/repo  -> QR do GitHub", 10, 78);
+    if (qrLabel.length()) { cv.setTextColor(TFT_RED); cv.drawString(cortar(qrLabel, 232), 4, 96); }
+    cv.drawRect(2, 112, 236, 20, 0x8420);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    String vis = qrInput;
+    if ((millis() / 500) % 2) vis += "_";
+    cv.drawString(cortar(vis, 228), 6, 122);
+    cv.setTextDatum(top_left);
+  }
+  flushTela();
+}
+
+// =====================================================================
 //  ATUALIZAR (OTA) - grava firmware novo pela WiFi, via navegador
 //  Usa o WiFi salvo no Sentinela. Precisa de particao com OTA.
 // =====================================================================
@@ -2747,9 +2842,9 @@ void otDesenhar() {
 void iconeRadar(int cx, int cy, float esc, bool on) {
   int r = (int)(24 * esc);
   if (r < 3) r = 3;
-  uint16_t anel = on ? TFT_DARKCYAN : COR_ICONE_FRACO;
-  uint16_t varr = on ? TFT_DARKGREEN : COR_ICONE_FRACO;
-  uint16_t blip = on ? TFT_RED : COR_ICONE_FRACO;
+  uint16_t anel = on ? 0x07E0 : COR_ICONE_FRACO;   // verde neon
+  uint16_t varr = on ? 0x5FE0 : COR_ICONE_FRACO;   // verde claro (varredura)
+  uint16_t blip = on ? 0xF800 : COR_ICONE_FRACO;   // vermelho (alvo)
   cv.drawCircle(cx, cy, r, anel);
   cv.drawCircle(cx, cy, (int)(r * 0.66f), anel);
   cv.drawCircle(cx, cy, (int)(r * 0.33f), anel);
@@ -2779,8 +2874,8 @@ void iconeEvilTwin(int cx, int cy, float esc, bool on) {
   int w = (int)(20 * esc), h = (int)(26 * esc);
   int off = (int)(6 * esc);
   int rr = max(1, (int)(3 * esc));
-  uint16_t tras = on ? TFT_PURPLE : COR_ICONE_FRACO;
-  uint16_t frente = on ? TFT_MAGENTA : COR_ICONE_FRACO;
+  uint16_t tras = on ? 0xFFE0 : COR_ICONE_FRACO;     // amarelo (combina com a moldura laranja)
+  uint16_t frente = on ? 0xFD20 : COR_ICONE_FRACO;   // laranja
   cv.drawRoundRect(cx - w / 2 + off, cy - h / 2 - off, w, h, rr, tras);
   cv.fillRoundRect(cx - w / 2 - off, cy - h / 2 + off, w, h, rr, frente);
 }
@@ -2789,9 +2884,9 @@ void iconeEvilTwin(int cx, int cy, float esc, bool on) {
 void iconeTracker(int cx, int cy, float esc, bool on) {
   int r = (int)(22 * esc);
   if (r < 3) r = 3;
-  uint16_t ext_c = on ? TFT_RED : COR_ICONE_FRACO;
-  uint16_t int_c = on ? TFT_MAROON : COR_ICONE_FRACO;
-  uint16_t cen = on ? TFT_NAVY : COR_ICONE_FRACO;
+  uint16_t ext_c = on ? 0xF800 : COR_ICONE_FRACO;  // vermelho
+  uint16_t int_c = on ? 0xFD20 : COR_ICONE_FRACO;  // laranja
+  uint16_t cen = on ? 0x07FF : COR_ICONE_FRACO;    // ciano (centro)
   cv.drawCircle(cx, cy, r, ext_c);
   cv.drawCircle(cx, cy, (int)(r * 0.5f), int_c);
   int ext = r + (int)(4 * esc);
@@ -2806,9 +2901,9 @@ void iconeSentinela(int cx, int cy, float esc, bool on) {
   if (r < 3) r = 3;
   int teto = cy - r;
   int base = cy - (int)(r * 0.1f);
-  uint16_t telh = on ? TFT_MAROON : COR_ICONE_FRACO;
-  uint16_t par = on ? TFT_NAVY : COR_ICONE_FRACO;
-  uint16_t porta = on ? TFT_DARKGREEN : COR_AREIA;
+  uint16_t telh = on ? 0xFB40 : COR_ICONE_FRACO;   // telhado laranja
+  uint16_t par = on ? 0x05BF : COR_ICONE_FRACO;    // parede azul (moldura)
+  uint16_t porta = on ? 0xFFE0 : COR_ICONE_FRACO;  // porta amarela
   cv.fillTriangle(cx, teto, cx - r, base, cx + r, base, telh);
   int bw = (int)(r * 1.3f), bh = (int)(r * 0.95f);
   cv.fillRect(cx - bw / 2, base, bw, bh, par);
@@ -2817,8 +2912,8 @@ void iconeSentinela(int cx, int cy, float esc, bool on) {
 
 // icone do Chat: dois baloes de fala (um atras, um na frente com reticencias)
 void iconeChat(int cx, int cy, float esc, bool on) {
-  uint16_t balTras = on ? TFT_DARKGREEN : COR_ICONE_FRACO;
-  uint16_t balFrente = on ? TFT_DARKCYAN : COR_ICONE_FRACO;
+  uint16_t balTras = on ? 0x07E0 : COR_ICONE_FRACO;    // verde neon
+  uint16_t balFrente = on ? 0x07FF : COR_ICONE_FRACO;  // ciano
   // balao de tras (menor, deslocado pra cima/direita)
   int w2 = (int)(22 * esc), h2 = (int)(15 * esc);
   cv.fillRoundRect(cx - w2 / 2 + (int)(8 * esc), cy - h2 / 2 - (int)(8 * esc),
@@ -2836,7 +2931,7 @@ void iconeChat(int cx, int cy, float esc, bool on) {
   int d = max(1, (int)(2 * esc));
   int fcx = x + w / 2;
   for (int k = -1; k <= 1; k++)
-    cv.fillCircle(fcx + k * (int)(7 * esc), py, d, COR_AREIA);
+    cv.fillCircle(fcx + k * (int)(7 * esc), py, d, TFT_BLACK);   // reticencias escuras sobre o balao
 }
 
 // icone do Scanner de Rede: uma lupa
@@ -2888,6 +2983,24 @@ void iconeTerminal(int cx, int cy, float esc, bool on) {
   cv.drawLine(px + (int)(9 * esc), py + (int)(6 * esc), px + (int)(18 * esc), py + (int)(6 * esc), cor);  // cursor _
 }
 
+// icone do QR Code: 3 finders + alguns modulos
+void iconeQr(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? TFT_WHITE : COR_ICONE_FRACO;
+  int s = (int)(20 * esc);
+  if (s < 6) s = 6;
+  int u = s / 3;
+  if (u < 2) u = 2;
+  int fx[3] = {cx - s, cx + s - 2 * u, cx - s};
+  int fy[3] = {cy - s, cy - s, cy + s - 2 * u};
+  for (int i = 0; i < 3; i++) {
+    cv.drawRect(fx[i], fy[i], 2 * u, 2 * u, cor);
+    cv.fillRect(fx[i] + u / 2, fy[i] + u / 2, u, u, cor);
+  }
+  cv.fillRect(cx, cy, u, u, cor);
+  cv.fillRect(cx + s - u, cy + s - u, u, u, cor);
+  cv.fillRect(cx + u, cy - u, u / 2, u / 2, cor);
+}
+
 // cor neon da moldura de cada ferramenta (indice = item do menu)
 static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Radar        - verde
@@ -2899,6 +3012,7 @@ static const uint16_t corNeon[MENU_N] = {
   0x3DFF,  // Scanner      - azul claro
   0x07FF,  // DNS          - ciano
   0x07E0,  // Terminal     - verde
+  0xFFE0,  // QR Code      - amarelo
   0xFFFF,  // OTA          - branco
 };
 
@@ -2960,6 +3074,7 @@ void menuDesenhar() {
       else if (i == 6) iconeScanner(cx, cyc, ei, aceso);
       else if (i == 7) iconeDns(cx, cyc, ei, aceso);
       else if (i == 8) iconeTerminal(cx, cyc, ei, aceso);
+      else if (i == 9) iconeQr(cx, cyc, ei, aceso);
       else iconeOta(cx, cyc, ei, aceso);
     }
   }
@@ -3007,6 +3122,7 @@ void abrir(int item) {
   else if (item == 6) { espNowDesligar(); tela = NETSCAN; nsEntrar(); }
   else if (item == 7) { espNowDesligar(); tela = DNSR; dnEntrar(); }
   else if (item == 8) { espNowDesligar(); tela = TERM; termEntrar(); }
+  else if (item == 9) { espNowDesligar(); tela = QRCODE; qrEntrar(); }
   else { espNowDesligar(); tela = OTAUP; otEntrar(); }
 }
 
@@ -3018,6 +3134,7 @@ void voltarMenu() {
   else if (tela == NETSCAN) nsSair();
   else if (tela == DNSR) dnSair();
   else if (tela == TERM) termSair();
+  else if (tela == QRCODE) qrSair();
   else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -3045,6 +3162,7 @@ void tratarTeclado() {
   if (st.del && tela == DNSR) { dnDel(); return; }
   if (st.del && tela == TERM) { termDel(); return; }
   if (st.tab && tela == TERM) { termTab(); return; }
+  if (st.del && tela == QRCODE) { qrDel(); return; }
 
   // ENTER
   if (st.enter) {
@@ -3060,6 +3178,7 @@ void tratarTeclado() {
     else if (tela == NETSCAN) nsEnter();
     else if (tela == DNSR) dnResolver();
     else if (tela == TERM) termEnter();
+    else if (tela == QRCODE) qrEnter();
     return;
   }
 
@@ -3078,6 +3197,11 @@ void tratarTeclado() {
     if (tela == TERM) {
       if (c == '`') voltarMenu();
       else termChar(c);
+      continue;
+    }
+    if (tela == QRCODE) {
+      if (c == '`') voltarMenu();
+      else qrChar(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -3326,6 +3450,7 @@ void loop() {
     else if (tela == NETSCAN) nsDesenhar();
     else if (tela == DNSR) dnDesenhar();
     else if (tela == TERM) termDesenhar();
+    else if (tela == QRCODE) qrDesenhar();
     else otDesenhar();
   }
 }
