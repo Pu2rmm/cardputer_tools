@@ -3059,6 +3059,14 @@ void menuDesenhar() {
       int boxR = (int)(30 * esc);
       uint16_t cor = corNeon[i];
       uint16_t dim = (cor >> 1) & 0x7BEF;   // versao escura p/ simular brilho (halo)
+
+      if (aceso) {                          // glow neon atras do icone selecionado
+        uint16_t gOut = (cor >> 3) & 0x18E3;   // 1/8 - halo externo suave
+        uint16_t gIn = (cor >> 2) & 0x39E7;    // 1/4 - nucleo mais aceso
+        cv.fillCircle(cx, cyc, boxR - 2, gOut);
+        cv.fillCircle(cx, cyc, boxR / 2, gIn);
+      }
+
       desenharOctagono(cx, cyc, boxR, dim);
       desenharOctagono(cx, cyc, boxR - 1, cor);
       if (aceso)   // reforca o selecionado (borda neon mais grossa)
