@@ -30,7 +30,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 ## ✨ Destaques
 
 - **Foco defensivo / blue-team** — detecta ataques e mapeia a própria rede, sem nunca atacar.
-- **9 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
+- **10 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
 - **Atualização OTA pela WiFi** (pelo navegador) — sem cabo e sem botão.
 - **Chat direto entre dois Cardputers** via ESP-NOW, sem internet.
 - **Descanso de tela** com relógio de ponteiros + abertura animada.
@@ -48,6 +48,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 | 💬 | **Chat ESP-NOW** | Conversa direta entre dois Cardputers, sem WiFi nem internet. |
 | 🔍 | **Scanner de Rede** | Descobre os aparelhos da rede, escaneia portas, identifica serviço, fabricante (OUI) e tipo do dispositivo. |
 | 🌐 | **DNS Resolver** | Resolve domínio → IP e o reverso (IP → nome, via PTR). |
+| 🖥️ | **Terminal** | Três abas numa só: **Shell** de comandos, **Serial (UART)** pelo Grove, e cliente **Telnet** pela WiFi. |
 | ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
 
 ## 🖥️ Hardware
@@ -102,6 +103,8 @@ Depois da primeira gravação pelo cabo, as próximas vão pela WiFi:
 | ![DNS Resolver](docs/dns.jpg) | ![OTA](docs/ota.jpg) |
 | **Anti-Tracker BLE** | **Detector de Deauth** |
 | ![Anti-Tracker BLE](docs/tracker.jpg) | ![Detector de Deauth](docs/deauth.jpg) |
+| **Terminal — Telnet** | **Terminal — Serial** |
+| ![Terminal Telnet](docs/terminal_telnet.jpg) | ![Terminal Serial](docs/terminal_serial.jpg) |
 
 ## 📝 Licença
 
