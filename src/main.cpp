@@ -20,6 +20,10 @@
 #include <WebServer.h>
 #include <Update.h>
 #include <qrcode.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include "secrets.h"
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
 #include "lwip/etharp.h"
@@ -39,7 +43,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, OTAUP };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, OTAUP };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -113,8 +117,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Atualizar (OTA)"};
-static const int MENU_N = 11;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Atualizar (OTA)"};
+static const int MENU_N = 12;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -2659,6 +2663,255 @@ void qrDesenhar() {
 }
 
 // =====================================================================
+//  ASSISTENTE IA - pergunta pro modelo na nuvem (Groq) via HTTPS
+//  Assistente de seguranca de rede defensiva. Usa o WiFi do Sentinela.
+// =====================================================================
+enum IaEstado { IA_CONECTANDO, IA_PRONTO, IA_PENSANDO, IA_SEMWIFI, IA_ERRO, IA_SEMCHAVE };
+static IaEstado iaEstado = IA_CONECTANDO;
+static std::vector<String> iaOut;
+static String iaInput = "";
+static uint32_t iaConIni = 0;
+
+void iaPush(const String &s) {
+  iaOut.push_back(s);
+  if (iaOut.size() > 120) iaOut.erase(iaOut.begin());
+}
+
+void iaPushWrap(String txt, int maxc) {
+  txt.replace("\n", " ");
+  txt.trim();
+  while (txt.length()) {
+    if ((int)txt.length() <= maxc) { iaPush(txt); break; }
+    int sp = txt.lastIndexOf(' ', maxc);
+    if (sp <= 0) sp = maxc;
+    iaPush(txt.substring(0, sp));
+    txt = txt.substring(sp + 1);
+  }
+}
+
+// converte UTF-8 acentuado em ASCII simples (a fonte da tela nao tem acento)
+String semAcento(const String &in) {
+  String out;
+  out.reserve(in.length());
+  for (int i = 0; i < (int)in.length(); i++) {
+    uint8_t c = (uint8_t)in[i];
+    if (c < 0x80) { out += (char)c; continue; }
+    if (c == 0xC3 && i + 1 < (int)in.length()) {
+      uint8_t d = (uint8_t)in[++i];
+      char r = '?';
+      switch (d) {
+        case 0xA1: case 0xA0: case 0xA2: case 0xA3: case 0xA4: r = 'a'; break;
+        case 0x81: case 0x80: case 0x82: case 0x83: case 0x84: r = 'A'; break;
+        case 0xA9: case 0xA8: case 0xAA: case 0xAB: r = 'e'; break;
+        case 0x89: case 0x88: case 0x8A: case 0x8B: r = 'E'; break;
+        case 0xAD: case 0xAC: case 0xAE: case 0xAF: r = 'i'; break;
+        case 0x8D: case 0x8C: case 0x8E: case 0x8F: r = 'I'; break;
+        case 0xB3: case 0xB2: case 0xB4: case 0xB5: case 0xB6: r = 'o'; break;
+        case 0x93: case 0x92: case 0x94: case 0x95: case 0x96: r = 'O'; break;
+        case 0xBA: case 0xB9: case 0xBB: case 0xBC: r = 'u'; break;
+        case 0x9A: case 0x99: case 0x9B: case 0x9C: r = 'U'; break;
+        case 0xA7: r = 'c'; break;
+        case 0x87: r = 'C'; break;
+        case 0xB1: r = 'n'; break;
+        case 0x91: r = 'N'; break;
+        default:   r = '?'; break;
+      }
+      out += r;
+      continue;
+    }
+    if (c == 0xC2 && i + 1 < (int)in.length()) { i++; continue; }  // º ª © etc -> descarta
+    if (c == 0xE2 && i + 2 < (int)in.length()) {                   // pontuacao "inteligente" (3 bytes)
+      uint8_t d = (uint8_t)in[i + 1], e = (uint8_t)in[i + 2];
+      i += 2;
+      if (d == 0x80) {
+        if (e == 0x93 || e == 0x94) out += '-';
+        else if (e == 0x9C || e == 0x9D) out += '"';
+        else if (e == 0x98 || e == 0x99) out += '\'';
+        else if (e == 0xA6) out += "...";
+        else out += ' ';
+      } else out += ' ';
+      continue;
+    }
+    // qualquer outro byte alto: ignora
+  }
+  return out;
+}
+
+void iaEntrar() {
+  iaOut.clear();
+  iaInput = "";
+  if (String(GROQ_KEY) == "COLE_AQUI_SUA_CHAVE_GROQ" || strlen(GROQ_KEY) < 10) {
+    iaEstado = IA_SEMCHAVE;
+    return;
+  }
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (!ss.length()) { iaEstado = IA_SEMWIFI; return; }
+  iaEstado = IA_CONECTANDO;
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Conectando ao WiFi...", 120, 66);
+  cv.setTextDatum(top_left);
+  flushTela();
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ss.c_str(), pw.c_str());
+  iaConIni = millis();
+}
+
+void iaSair() {
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+}
+
+void iaChar(char c) { if (c >= 32 && c < 127 && iaInput.length() < 100) iaInput += c; }
+void iaDel() { if (iaInput.length()) iaInput.remove(iaInput.length() - 1); }
+
+void iaDesenharBase();   // fwd
+
+void iaPerguntar() {
+  if (iaEstado != IA_PRONTO) return;
+  String q = iaInput;
+  q.trim();
+  if (!q.length()) return;
+  iaInput = "";
+  iaPush("Voce: " + q);
+  iaEstado = IA_PENSANDO;
+  iaDesenharBase();      // mostra "pensando..." antes da chamada (que trava)
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient https;
+  https.setTimeout(20000);
+  if (!https.begin(client, "https://api.groq.com/openai/v1/chat/completions")) {
+    iaPush("[erro de conexao]");
+    iaEstado = IA_PRONTO;
+    return;
+  }
+  https.addHeader("Content-Type", "application/json");
+  https.addHeader("Authorization", String("Bearer ") + GROQ_KEY);
+
+  DynamicJsonDocument reqDoc(1024);
+  reqDoc["model"] = GROQ_MODEL;
+  reqDoc["temperature"] = 0.4;
+  reqDoc["max_tokens"] = 280;
+  JsonArray msgs = reqDoc.createNestedArray("messages");
+  JsonObject sys = msgs.createNestedObject();
+  sys["role"] = "system";
+  sys["content"] = "Voce e um assistente de seguranca de redes defensiva embarcado num Cardputer. "
+                   "Responda sempre em portugues do Brasil, curto e direto, no maximo 6 linhas. "
+                   "Foco em defesa, analise e explicacao; nunca ensine a atacar.";
+  JsonObject usr = msgs.createNestedObject();
+  usr["role"] = "user";
+  usr["content"] = q;
+  String body;
+  serializeJson(reqDoc, body);
+
+  int code = https.POST(body);
+  if (code == 200) {
+    String resp = https.getString();
+    DynamicJsonDocument rd(8192);
+    DeserializationError e = deserializeJson(rd, resp);
+    if (!e) {
+      const char *ans = rd["choices"][0]["message"]["content"];
+      if (ans && strlen(ans)) { iaPush("IA:"); iaPushWrap(semAcento(String(ans)), 38); }
+      else iaPush("[resposta vazia]");
+    } else {
+      iaPush("[erro ao ler resposta]");
+    }
+  } else if (code == 401) {
+    iaPush("[chave invalida (401)]");
+  } else {
+    iaPush("[HTTP " + String(code) + "]");
+  }
+  https.end();
+  iaEstado = IA_PRONTO;
+}
+
+void iaLoop() {
+  if (iaEstado == IA_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) {
+      iaEstado = IA_PRONTO;
+      iaPush("Assistente de seguranca pronto.");
+      iaPush("Pergunte algo + ENTER.");
+    } else if (millis() - iaConIni > 15000) {
+      iaEstado = IA_ERRO;
+    }
+  }
+}
+
+void iaDesenharBase() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0xF81F);
+  cv.setTextDatum(top_left);
+  cv.drawString("Assistente IA", 4, 0);
+  uint16_t cst = TFT_RED;
+  const char *st = "sem conexao";
+  if (iaEstado == IA_PRONTO) { cst = TFT_GREEN; st = "online"; }
+  else if (iaEstado == IA_PENSANDO) { cst = TFT_YELLOW; st = "pensando..."; }
+  else if (iaEstado == IA_CONECTANDO) { cst = TFT_YELLOW; st = "conectando"; }
+  else if (iaEstado == IA_SEMWIFI) { cst = TFT_RED; st = "sem WiFi"; }
+  else if (iaEstado == IA_SEMCHAVE) { cst = TFT_RED; st = "sem chave"; }
+  cv.setTextColor(cst);
+  cv.setTextDatum(top_right);
+  cv.drawString(st, 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (iaEstado == IA_SEMCHAVE) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Edite o secrets.h e cole", 8, 44);
+    cv.drawString("a chave do Groq.", 8, 62);
+    flushTela();
+    return;
+  }
+  if (iaEstado == IA_SEMWIFI) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Conecte no Sentinela antes.", 8, 50);
+    flushTela();
+    return;
+  }
+  if (iaEstado == IA_ERRO) {
+    cv.setTextColor(TFT_RED);
+    cv.drawString("Falha ao conectar.", 8, 50);
+    flushTela();
+    return;
+  }
+
+  const int y0 = 20, lh = 15, maxl = 6;
+  int total = iaOut.size();
+  int ini = total > maxl ? total - maxl : 0;
+  int y = y0;
+  for (int i = ini; i < total; i++) {
+    const String &l = iaOut[i];
+    if (l.startsWith("Voce:")) cv.setTextColor(TFT_GREENYELLOW);
+    else if (l.startsWith("IA:") || l.startsWith("[")) cv.setTextColor(0xFD3F);
+    else cv.setTextColor(TFT_WHITE);
+    cv.drawString(cortar(l, 236), 4, y);
+    y += lh;
+  }
+
+  cv.drawRect(2, 112, 236, 20, 0x780F);
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_left);
+  String vis = "> " + iaInput;
+  if ((millis() / 500) % 2) vis += "_";
+  cv.drawString(cortar(vis, 228), 6, 122);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+void iaDesenhar() { iaDesenharBase(); }
+
+// =====================================================================
 //  ATUALIZAR (OTA) - grava firmware novo pela WiFi, via navegador
 //  Usa o WiFi salvo no Sentinela. Precisa de particao com OTA.
 // =====================================================================
@@ -2971,6 +3224,24 @@ void iconeOta(int cx, int cy, float esc, bool on) {
   cv.drawLine(cx + s, cy + (int)(s * 0.6f), cx + s, cy + s, cor);  // bandeja dir
 }
 
+// icone da IA: cabeca de robo com antena
+void iconeIa(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0xF81F : COR_ICONE_FRACO;          // magenta
+  uint16_t olho = on ? 0x07FF : COR_ICONE_FRACO;         // ciano
+  int w = (int)(16 * esc), h = (int)(14 * esc);
+  if (w < 5) w = 5;
+  if (h < 4) h = 4;
+  int ar = (int)(3 * esc); if (ar < 1) ar = 1;
+  cv.drawLine(cx, cy - h - (int)(6 * esc), cx, cy - h, cor);        // haste antena
+  cv.fillCircle(cx, cy - h - (int)(6 * esc), ar, cor);             // bolinha antena
+  cv.drawRoundRect(cx - w, cy - h, 2 * w, 2 * h + (int)(2 * esc), (int)(4 * esc), cor);  // cabeca
+  int ex = (int)(6 * esc), ey = (int)(2 * esc), er = (int)(3 * esc);
+  if (er < 2) er = 2;
+  cv.fillCircle(cx - ex, cy - ey, er, olho);                       // olho esq
+  cv.fillCircle(cx + ex, cy - ey, er, olho);                       // olho dir
+  cv.drawLine(cx - (int)(5 * esc), cy + (int)(6 * esc), cx + (int)(5 * esc), cy + (int)(6 * esc), cor);  // boca
+}
+
 // icone do Terminal: um monitor com o prompt >_
 void iconeTerminal(int cx, int cy, float esc, bool on) {
   uint16_t cor = on ? TFT_GREEN : COR_ICONE_FRACO;
@@ -3013,6 +3284,7 @@ static const uint16_t corNeon[MENU_N] = {
   0x07FF,  // DNS          - ciano
   0x07E0,  // Terminal     - verde
   0xFFE0,  // QR Code      - amarelo
+  0xF81F,  // IA           - magenta
   0xFFFF,  // OTA          - branco
 };
 
@@ -3083,6 +3355,7 @@ void menuDesenhar() {
       else if (i == 7) iconeDns(cx, cyc, ei, aceso);
       else if (i == 8) iconeTerminal(cx, cyc, ei, aceso);
       else if (i == 9) iconeQr(cx, cyc, ei, aceso);
+      else if (i == 10) iconeIa(cx, cyc, ei, aceso);
       else iconeOta(cx, cyc, ei, aceso);
     }
   }
@@ -3131,6 +3404,7 @@ void abrir(int item) {
   else if (item == 7) { espNowDesligar(); tela = DNSR; dnEntrar(); }
   else if (item == 8) { espNowDesligar(); tela = TERM; termEntrar(); }
   else if (item == 9) { espNowDesligar(); tela = QRCODE; qrEntrar(); }
+  else if (item == 10) { espNowDesligar(); tela = IA; iaEntrar(); }
   else { espNowDesligar(); tela = OTAUP; otEntrar(); }
 }
 
@@ -3143,6 +3417,7 @@ void voltarMenu() {
   else if (tela == DNSR) dnSair();
   else if (tela == TERM) termSair();
   else if (tela == QRCODE) qrSair();
+  else if (tela == IA) iaSair();
   else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -3171,6 +3446,7 @@ void tratarTeclado() {
   if (st.del && tela == TERM) { termDel(); return; }
   if (st.tab && tela == TERM) { termTab(); return; }
   if (st.del && tela == QRCODE) { qrDel(); return; }
+  if (st.del && tela == IA) { iaDel(); return; }
 
   // ENTER
   if (st.enter) {
@@ -3187,6 +3463,7 @@ void tratarTeclado() {
     else if (tela == DNSR) dnResolver();
     else if (tela == TERM) termEnter();
     else if (tela == QRCODE) qrEnter();
+    else if (tela == IA) iaPerguntar();
     return;
   }
 
@@ -3210,6 +3487,11 @@ void tratarTeclado() {
     if (tela == QRCODE) {
       if (c == '`') voltarMenu();
       else qrChar(c);
+      continue;
+    }
+    if (tela == IA) {
+      if (c == '`') voltarMenu();
+      else iaChar(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -3428,6 +3710,7 @@ void loop() {
   else if (tela == NETSCAN) nsLoop();
   else if (tela == DNSR) dnLoop();
   else if (tela == TERM) termLoop();
+  else if (tela == IA) iaLoop();
   else if (tela == OTAUP) otLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
@@ -3459,6 +3742,7 @@ void loop() {
     else if (tela == DNSR) dnDesenhar();
     else if (tela == TERM) termDesenhar();
     else if (tela == QRCODE) qrDesenhar();
+    else if (tela == IA) iaDesenhar();
     else otDesenhar();
   }
 }
