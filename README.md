@@ -30,7 +30,8 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 ## ✨ Destaques
 
 - **Foco defensivo / blue-team** — detecta ataques e mapeia a própria rede, sem nunca atacar.
-- **10 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
+- **12 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
+- **Assistente de IA na nuvem** (Groq) com persona de segurança de redes defensiva.
 - **Atualização OTA pela WiFi** (pelo navegador) — sem cabo e sem botão.
 - **Chat direto entre dois Cardputers** via ESP-NOW, sem internet.
 - **Descanso de tela** com relógio de ponteiros + abertura animada.
@@ -49,6 +50,8 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 | 🔍 | **Scanner de Rede** | Descobre os aparelhos da rede, escaneia portas, identifica serviço, fabricante (OUI) e tipo do dispositivo. |
 | 🌐 | **DNS Resolver** | Resolve domínio → IP e o reverso (IP → nome, via PTR). |
 | 🖥️ | **Terminal** | Três abas numa só: **Shell** de comandos, **Serial (UART)** pelo Grove, e cliente **Telnet** pela WiFi. |
+| 📱 | **QR Code** | Gera QR Code na tela a partir de texto/URL, com atalhos para rede WiFi e para o repositório. |
+| 🤖 | **Assistente IA** | Pergunta a uma IA na nuvem (Groq) sobre segurança de redes defensiva — resposta direto na tela. Precisa de uma chave de API grátis. |
 | ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
 
 ## 🖥️ Hardware
@@ -66,7 +69,7 @@ Projeto em **PlatformIO** (VS Code). Dois alvos:
 | `cardputer` | Cardputer v1.1 (só a tela nativa) |
 | `cardputer_adv` | Cardputer ADV (com a tela externa do kit) |
 
-Bibliotecas (o PlatformIO baixa sozinho): `M5Cardputer`, `NimBLE-Arduino`.
+Bibliotecas (o PlatformIO baixa sozinho): `M5Cardputer`, `NimBLE-Arduino`, `QRCode`, `ArduinoJson`.
 Partição: `default_8MB.csv` (com espaço de OTA).
 
 ```bash
@@ -86,6 +89,26 @@ Depois da primeira gravação pelo cabo, as próximas vão pela WiFi:
    **Atualizar**. O aparelho grava e reinicia sozinho.
 
 > A rede do Scanner/Sentinela/DNS/OTA é a salva no **Sentinela da Rede** — configure-a lá uma vez.
+
+## 🤖 Configurar o Assistente IA
+
+A ferramenta de IA usa a **API do Groq** (tem camada grátis). A chave fica num arquivo
+`src/secrets.h` que **não** vai para o GitHub (está no `.gitignore`).
+
+1. Crie uma conta em **[console.groq.com](https://console.groq.com)** (dá para entrar com Google).
+2. Vá em **API Keys** → **Create API Key** e copie a chave (começa com `gsk_...`).
+3. Crie o arquivo `src/secrets.h` com este conteúdo e cole a sua chave:
+
+   ```cpp
+   #pragma once
+   #define GROQ_KEY    "cole_aqui_sua_chave_gsk"
+   #define GROQ_MODEL  "openai/gpt-oss-20b"
+   ```
+
+4. Compile e grave. No menu, abra **Assistente IA**, aguarde o `online`, digite a pergunta e `ENTER`.
+
+> O `GROQ_MODEL` é fácil de trocar caso o Groq descontinue o modelo — é só editar essa linha.
+> A IA usa a mesma rede WiFi salva no **Sentinela da Rede**.
 
 ## ⌨️ Controles
 
