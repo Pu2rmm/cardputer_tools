@@ -25,7 +25,9 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include <esp_sleep.h>
+#include <ESPmDNS.h>
 #include "secrets.h"
+#include "icon_png.h"
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
 #include "lwip/etharp.h"
@@ -3161,6 +3163,9 @@ static uint32_t pnReqs = 0;
 static const char *PN_HTML = R"HTML(
 <!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
+<link rel=manifest href=/manifest.json>
+<meta name=theme-color content="#070b14">
+<link rel=apple-touch-icon href=/icon-192.png>
 <title>Cardputer Tools</title><style>
 body{font-family:system-ui,sans-serif;background:#070b14;color:#cfe3ff;margin:0;padding:16px}
 h1{font-size:20px;color:#3dd6ff;margin:0 0 2px}
@@ -3214,6 +3219,27 @@ setInterval(tick,3000);tick();
 
 void pnRotas() {
   pnServer.on("/", HTTP_GET, []() { pnReqs++; pnServer.send(200, "text/html", PN_HTML); });
+  pnServer.on("/manifest.json", HTTP_GET, []() {
+#ifdef TELA_EXTERNA
+    const char *nome = "Cardputer ADV"; const char *curto = "CT ADV";
+#else
+    const char *nome = "Cardputer v1.1"; const char *curto = "CT v1.1";
+#endif
+    String m = "{\"name\":\"";
+    m += nome;
+    m += "\",\"short_name\":\"";
+    m += curto;
+    m += "\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#070b14\",\"theme_color\":\"#070b14\",";
+    m += "\"icons\":[{\"src\":\"/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any maskable\"},";
+    m += "{\"src\":\"/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any maskable\"}]}";
+    pnServer.send(200, "application/manifest+json", m);
+  });
+  pnServer.on("/icon-192.png", HTTP_GET, []() {
+    pnServer.send_P(200, "image/png", (const char *)ICON192, ICON192_LEN);
+  });
+  pnServer.on("/icon-512.png", HTTP_GET, []() {
+    pnServer.send_P(200, "image/png", (const char *)ICON512, ICON512_LEN);
+  });
   pnServer.on("/api/status", HTTP_GET, []() {
     pnReqs++;
     uint32_t up = millis() / 1000;
@@ -3293,7 +3319,7 @@ void pnEntrar() {
 }
 
 void pnSair() {
-  if (pnServidorNo) { pnServer.stop(); pnServidorNo = false; }
+  if (pnServidorNo) { pnServer.stop(); pnServidorNo = false; MDNS.end(); }
   WiFi.disconnect(true);
   delay(40);
   WiFi.mode(WIFI_STA);
@@ -3304,6 +3330,12 @@ void pnLoop() {
     if (WiFi.status() == WL_CONNECTED) {
       pnRotas();
       pnServer.begin();
+#ifdef TELA_EXTERNA
+      MDNS.begin("cardputer-adv");
+#else
+      MDNS.begin("cardputer-v11");
+#endif
+      MDNS.addService("http", "tcp", 80);
       pnServidorNo = true;
       pnEstado = PN_ATIVO;
     } else if (millis() - pnConIni > 15000) {
@@ -3345,17 +3377,21 @@ void pnDesenhar() {
     return;
   }
   cv.setTextColor(TFT_GREEN);
-  cv.drawString("Painel no ar!", 8, 26);
+  cv.drawString("Painel no ar!", 8, 22);
   cv.setTextColor(TFT_WHITE);
-  cv.drawString("No navegador do celular:", 8, 50);
+  cv.drawString("No navegador do celular:", 8, 44);
   cv.setTextColor(0x3DFF);
   cv.setFont(&fonts::Font4);
-  cv.drawString("http://" + WiFi.localIP().toString(), 8, 70);
+  cv.drawString("http://" + WiFi.localIP().toString(), 8, 62);
   cv.setFont(&fonts::Font2);
   cv.setTextColor(TFT_LIGHTGREY);
-  cv.drawString("(mesma rede WiFi)", 8, 98);
+#ifdef TELA_EXTERNA
+  cv.drawString("ou http://cardputer-adv.local", 8, 88);
+#else
+  cv.drawString("ou http://cardputer-v11.local", 8, 88);
+#endif
   cv.setTextColor(TFT_DARKGREY);
-  cv.drawString("acessos: " + String(pnReqs), 8, 116);
+  cv.drawString("(mesma rede WiFi)   acessos: " + String(pnReqs), 8, 110);
   flushTela();
 }
 
