@@ -23,6 +23,8 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <time.h>
+#include <esp_sleep.h>
 #include "secrets.h"
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
@@ -43,7 +45,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, OTAUP };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, OTAUP, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -117,8 +119,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Atualizar (OTA)"};
-static const int MENU_N = 12;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Atualizar (OTA)", "Desligar"};
+static const int MENU_N = 14;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -162,6 +164,76 @@ void mostrarRot() {
     cv.drawString("ROT " + String(rotacao), 120, 0);
     cv.setTextDatum(top_left);
   }
+}
+
+// =====================================================================
+//  LOGS / NVM - historico de eventos de seguranca, salvo na memoria
+//  Fica guardado mesmo desligando. As ferramentas de defesa anotam aqui.
+// =====================================================================
+static String  logData = "";          // linhas separadas por \n (seq|tempo|tipo|msg)
+static bool    logCarregado = false;
+static uint16_t logSeq = 0;
+
+void logCarregar() {
+  prefs.begin("logs", true);
+  logData = prefs.getString("data", "");
+  logSeq  = prefs.getUShort("seq", 0);
+  prefs.end();
+  logCarregado = true;
+}
+
+void logSalvar() {
+  prefs.begin("logs", false);
+  prefs.putString("data", logData);
+  prefs.putUShort("seq", logSeq);
+  prefs.end();
+}
+
+String logCarimbo() {
+  time_t agora = time(nullptr);
+  char b[20];
+  if (agora > 1700000000) {           // relogio real sincronizado (NTP)
+    struct tm t;
+    localtime_r(&agora, &t);
+    snprintf(b, sizeof(b), "%02d/%02d %02d:%02d", t.tm_mday, t.tm_mon + 1, t.tm_hour, t.tm_min);
+  } else {                            // sem hora real: tempo ligado
+    uint32_t s = millis() / 1000;
+    snprintf(b, sizeof(b), "+%luh%02lu", (unsigned long)(s / 3600), (unsigned long)((s % 3600) / 60));
+  }
+  return String(b);
+}
+
+void logAdd(const String &tipo, const String &msg) {
+  if (!logCarregado) logCarregar();
+  logSeq++;
+  String linha = String(logSeq) + "|" + logCarimbo() + "|" + tipo + "|" + msg;
+  if (logData.length()) logData += "\n";
+  logData += linha;
+  while (logData.length() > 2200) {   // mantem ~2KB, descarta as mais antigas
+    int nl = logData.indexOf('\n');
+    if (nl < 0) break;
+    logData = logData.substring(nl + 1);
+  }
+  logSalvar();
+}
+
+void logLimpar() {
+  logData = "";
+  prefs.begin("logs", false);
+  prefs.remove("data");
+  prefs.end();
+}
+
+int logQtd() {   // quantas linhas
+  if (logData.length() == 0) return 0;
+  int n = 1;
+  for (int i = 0; i < (int)logData.length(); i++) if (logData[i] == '\n') n++;
+  return n;
+}
+
+// sincroniza o relogio por NTP (fuso Brasil -3h); chamado quando ha WiFi
+void horaSync() {
+  configTime(-3 * 3600, 0, "pool.ntp.org", "a.st1.ntp.br");
 }
 
 // =====================================================================
@@ -428,7 +500,7 @@ enum DxVista { CANAIS, LISTA };
 static DxVista dxVista = CANAIS;
 static bool dxTravado = false, dxSom = true;
 static int dxSel = 0;
-static uint32_t dxHop = 0, dxAtaque = 0, dxBeep = 0;
+static uint32_t dxHop = 0, dxAtaque = 0, dxBeep = 0, dxLogCd = 0;
 static uint32_t dxTSeg = 0, dxUltTotal = 0, dxTaxa = 0;
 static const uint32_t HOP_MS = 300, JANELA = 4000;
 
@@ -685,6 +757,12 @@ void dxLoop() {
     dxUltTotal = t;
     dxTSeg = millis();
   }
+  // registra no log quando ha ataque (no maximo 1 a cada 60s)
+  bool atq = (millis() - dxAtaque < JANELA) && (totalDeauth + totalDisassoc > 0);
+  if (atq && millis() - dxLogCd > 60000) {
+    dxLogCd = millis();
+    logAdd("DEAUTH", "ataque no canal " + String(canalAtual));
+  }
 }
 
 // =====================================================================
@@ -705,6 +783,7 @@ struct Suspeito {
   std::vector<int> membros; // indices em etRedes
 };
 static std::vector<Suspeito> etSusp;
+static std::vector<String> etLogado;   // SSIDs ja registrados no log (evita repetir)
 
 void etIniciarScan() {
   if (etEscaneando) return;
@@ -730,6 +809,12 @@ void etRecomputar() {
       wifi_auth_mode_t seg0 = etRedes[s.membros[0]].seg;
       for (int m : s.membros) if (etRedes[m].seg != seg0) s.segDif = true;
       etSusp.push_back(s);
+      // registra no log os casos realmente suspeitos (mesmo SSID, seguranca diferente), 1x por SSID
+      if (s.segDif) {
+        bool ja = false;
+        for (auto &x : etLogado) if (x == s.ssid) { ja = true; break; }
+        if (!ja) { etLogado.push_back(s.ssid); logAdd("EVILTWIN", s.ssid); }
+      }
     }
   }
   std::sort(etSusp.begin(), etSusp.end(), [](const Suspeito &a, const Suspeito &b) {
@@ -1201,6 +1286,7 @@ void snRegistrar(ip4_addr_t *ipp, struct eth_addr *eth) {
   snDisp.push_back(d);
   if (snBaseline) {
     snAlerta = millis();
+    logAdd("REDE", "novo: " + d.ip.toString());
     if (snSom && millis() - snBeep > 2000) { M5Cardputer.Speaker.tone(2400, 90); snBeep = millis(); }
   }
 }
@@ -1762,6 +1848,7 @@ void nsEntrar() {
   esp_wifi_set_promiscuous(false);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();   // sincroniza o relogio p/ os logs ganharem data/hora real
   nsConIni = millis();
 }
 
@@ -2037,6 +2124,7 @@ void dnEntrar() {
   esp_wifi_set_promiscuous(false);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();   // sincroniza o relogio p/ os logs ganharem data/hora real
   dnConIni = millis();
 }
 
@@ -2288,6 +2376,7 @@ void tnConectar(const String &alvo) {
     tnPush("[conectando ao WiFi " + ss + "...]");
     WiFi.mode(WIFI_STA);
     WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();   // sincroniza o relogio p/ os logs ganharem data/hora real
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(150);
     if (WiFi.status() != WL_CONNECTED) { tnPush("[falha no WiFi]"); return; }
@@ -2350,6 +2439,7 @@ void termExec(const String &linha) {
     termPrint("conectando a " + ss + "...");
     WiFi.mode(WIFI_STA);
     WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();   // sincroniza o relogio p/ os logs ganharem data/hora real
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 9000) delay(150);
     if (WiFi.status() == WL_CONNECTED) termPrint("conectado: " + WiFi.localIP().toString());
@@ -2760,6 +2850,7 @@ void iaEntrar() {
   esp_wifi_set_promiscuous(false);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();   // sincroniza o relogio p/ os logs ganharem data/hora real
   iaConIni = millis();
 }
 
@@ -2912,6 +3003,151 @@ void iaDesenharBase() {
 void iaDesenhar() { iaDesenharBase(); }
 
 // =====================================================================
+//  LOGS - visualizador do historico de eventos (salvo na NVM)
+// =====================================================================
+static int  logsScroll = 0;
+static bool logsConfirmar = false;
+
+static std::vector<String> logsLinhas() {
+  std::vector<String> v;
+  int start = 0;
+  for (int i = 0; i <= (int)logData.length(); i++) {
+    if (i == (int)logData.length() || logData[i] == '\n') {
+      if (i > start) v.push_back(logData.substring(start, i));
+      start = i + 1;
+    }
+  }
+  return v;
+}
+
+void logsEntrar() {
+  if (!logCarregado) logCarregar();
+  logsConfirmar = false;
+  int n = logQtd();
+  logsScroll = n > 6 ? n - 6 : 0;    // comeca mostrando os eventos mais recentes
+}
+
+void logsDel() {                     // DEL = limpar tudo (confirma em 2 toques)
+  if (!logsConfirmar) { logsConfirmar = true; return; }
+  logLimpar();
+  logsConfirmar = false;
+  logsScroll = 0;
+}
+
+void logsTeclado(char c) {
+  logsConfirmar = false;             // qualquer outra tecla cancela a limpeza
+  int n = logQtd();
+  int maxTop = n > 6 ? n - 6 : 0;
+  if (c == ';') { if (logsScroll > 0) logsScroll--; }           // sobe (mais antigo)
+  else if (c == '.') { if (logsScroll < maxTop) logsScroll++; } // desce (mais novo)
+}
+
+void logsDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0x057F);
+  cv.setTextDatum(top_left);
+  cv.drawString("Logs", 4, 0);
+  int n = logQtd();
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString(String(n) + " evt", 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (logsConfirmar) {
+    cv.fillRect(0, 17, 240, 14, 0x8000);
+    cv.setTextColor(TFT_WHITE);
+    cv.drawString("DEL de novo p/ apagar tudo", 6, 17);
+  }
+
+  if (n == 0) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Nenhum evento ainda.", 8, 52);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.drawString("As defesas anotam aqui.", 8, 70);
+    flushTela();
+    return;
+  }
+
+  std::vector<String> ls = logsLinhas();
+  if (logsScroll > (int)ls.size() - 1) logsScroll = ls.size() - 1;
+  if (logsScroll < 0) logsScroll = 0;
+  int y = logsConfirmar ? 33 : 20;
+  const int lh = 16;
+  int maxl = logsConfirmar ? 5 : 6;
+  for (int i = logsScroll; i < (int)ls.size() && i < logsScroll + maxl; i++) {
+    String l = ls[i];                              // formato: seq|tempo|tipo|msg
+    int p1 = l.indexOf('|');
+    int p2 = l.indexOf('|', p1 + 1);
+    int p3 = l.indexOf('|', p2 + 1);
+    String tempo = (p1 >= 0 && p2 > p1) ? l.substring(p1 + 1, p2) : "";
+    String tipo  = (p2 >= 0 && p3 > p2) ? l.substring(p2 + 1, p3) : "";
+    String msg   = (p3 >= 0) ? l.substring(p3 + 1) : l;
+    uint16_t ct = TFT_WHITE;
+    if (tipo == "DEAUTH") ct = 0x3DFF;
+    else if (tipo == "EVILTWIN") ct = TFT_ORANGE;
+    else if (tipo == "REDE") ct = 0x05BF;
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString(cortar(tempo, 80), 4, y);
+    cv.setTextColor(ct);
+    cv.drawString(cortar(msg, 150), 88, y);
+    y += lh;
+  }
+  cv.setTextColor(TFT_DARKGREY);
+  cv.setTextDatum(bottom_right);
+  cv.drawString(";/. rola  DEL limpa", 236, 133);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
+//  DESLIGAR - power off real (se o hardware cortar a energia) ou sono profundo
+// =====================================================================
+void desligarAgora() {
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font4);
+  cv.setTextColor(TFT_RED);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Ate logo! 73", 120, 58);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.drawString("PU2RMM", 120, 90);
+  cv.setTextDatum(top_left);
+  flushTela();
+  M5Cardputer.Speaker.tone(1400, 110); delay(130);
+  M5Cardputer.Speaker.tone(900, 160);  delay(430);
+
+  M5Cardputer.Display.setBrightness(0);
+  M5Cardputer.Display.sleep();
+#ifdef TELA_EXTERNA
+  telaExt.fillScreen(TFT_BLACK);
+#endif
+
+  M5.Power.powerOff();                        // desligamento real, se o circuito permitir
+  // nao cortou a energia: cai no sono profundo (consumo quase zero), acorda apertando G0
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
+  esp_deep_sleep_start();
+}
+
+void offDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font4);
+  cv.setTextColor(TFT_RED);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Desligar?", 120, 44);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_WHITE);
+  cv.drawString("OK / ENTER = desligar", 120, 82);
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.drawString("`  = cancelar", 120, 102);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
 //  ATUALIZAR (OTA) - grava firmware novo pela WiFi, via navegador
 //  Usa o WiFi salvo no Sentinela. Precisa de particao com OTA.
 // =====================================================================
@@ -2975,6 +3211,7 @@ void otEntrar() {
   esp_wifi_set_promiscuous(false);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();   // sincroniza o relogio p/ os logs ganharem data/hora real
   otConIni = millis();
 }
 
@@ -3242,6 +3479,36 @@ void iconeIa(int cx, int cy, float esc, bool on) {
   cv.drawLine(cx - (int)(5 * esc), cy + (int)(6 * esc), cx + (int)(5 * esc), cy + (int)(6 * esc), cor);  // boca
 }
 
+// icone dos Logs: uma folha com linhas (registro)
+void iconeLogs(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0x057F : COR_ICONE_FRACO;   // azul
+  int w = (int)(14 * esc), h = (int)(18 * esc);
+  if (w < 5) w = 5;
+  if (h < 6) h = 6;
+  cv.drawRect(cx - w, cy - h, 2 * w, 2 * h, cor);              // folha
+  int yl = cy - h + (int)(5 * esc);
+  int passo = (int)(5 * esc); if (passo < 3) passo = 3;
+  for (int k = 0; k < 3; k++) {                               // linhas de texto
+    cv.drawLine(cx - w + (int)(4 * esc), yl, cx + w - (int)(4 * esc), yl, cor);
+    yl += passo;
+  }
+}
+
+// icone do Desligar: simbolo de power (circulo aberto no topo + risco)
+void iconeOff(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0xF800 : COR_ICONE_FRACO;   // vermelho
+  int r = (int)(13 * esc);
+  if (r < 5) r = 5;
+  for (int a = -70; a <= 250; a += 12) {            // arco com abertura no topo
+    float r1 = a * 3.14159f / 180.0f;
+    float r2 = (a + 12) * 3.14159f / 180.0f;
+    cv.drawLine(cx + (int)(cosf(r1) * r), cy + (int)(sinf(r1) * r),
+                cx + (int)(cosf(r2) * r), cy + (int)(sinf(r2) * r), cor);
+  }
+  cv.drawLine(cx, cy - r - (int)(2 * esc), cx, cy - (int)(2 * esc), cor);        // risco vertical
+  cv.drawLine(cx - 1, cy - r - (int)(2 * esc), cx - 1, cy - (int)(2 * esc), cor);
+}
+
 // icone do Terminal: um monitor com o prompt >_
 void iconeTerminal(int cx, int cy, float esc, bool on) {
   uint16_t cor = on ? TFT_GREEN : COR_ICONE_FRACO;
@@ -3285,7 +3552,9 @@ static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Terminal     - verde
   0xFFE0,  // QR Code      - amarelo
   0xF81F,  // IA           - magenta
+  0x057F,  // Logs         - azul
   0xFFFF,  // OTA          - branco
+  0xF800,  // Desligar     - vermelho
 };
 
 // moldura octogonal estilo HUD (contorno em neon)
@@ -3356,7 +3625,9 @@ void menuDesenhar() {
       else if (i == 8) iconeTerminal(cx, cyc, ei, aceso);
       else if (i == 9) iconeQr(cx, cyc, ei, aceso);
       else if (i == 10) iconeIa(cx, cyc, ei, aceso);
-      else iconeOta(cx, cyc, ei, aceso);
+      else if (i == 11) iconeLogs(cx, cyc, ei, aceso);
+      else if (i == 12) iconeOta(cx, cyc, ei, aceso);
+      else iconeOff(cx, cyc, ei, aceso);
     }
   }
 
@@ -3405,7 +3676,9 @@ void abrir(int item) {
   else if (item == 8) { espNowDesligar(); tela = TERM; termEntrar(); }
   else if (item == 9) { espNowDesligar(); tela = QRCODE; qrEntrar(); }
   else if (item == 10) { espNowDesligar(); tela = IA; iaEntrar(); }
-  else { espNowDesligar(); tela = OTAUP; otEntrar(); }
+  else if (item == 11) { tela = LOGS; logsEntrar(); }   // passivo: mantem a escuta ESP-NOW
+  else if (item == 12) { espNowDesligar(); tela = OTAUP; otEntrar(); }
+  else { espNowDesligar(); tela = SHUTD; offDesenhar(); }
 }
 
 void voltarMenu() {
@@ -3447,6 +3720,7 @@ void tratarTeclado() {
   if (st.tab && tela == TERM) { termTab(); return; }
   if (st.del && tela == QRCODE) { qrDel(); return; }
   if (st.del && tela == IA) { iaDel(); return; }
+  if (st.del && tela == LOGS) { logsDel(); return; }
 
   // ENTER
   if (st.enter) {
@@ -3464,6 +3738,7 @@ void tratarTeclado() {
     else if (tela == TERM) termEnter();
     else if (tela == QRCODE) qrEnter();
     else if (tela == IA) iaPerguntar();
+    else if (tela == SHUTD) desligarAgora();
     return;
   }
 
@@ -3492,6 +3767,15 @@ void tratarTeclado() {
     if (tela == IA) {
       if (c == '`') voltarMenu();
       else iaChar(c);
+      continue;
+    }
+    if (tela == LOGS) {
+      if (c == '`') voltarMenu();
+      else logsTeclado(c);
+      continue;
+    }
+    if (tela == SHUTD) {
+      if (c == '`') voltarMenu();     // qualquer outra tecla ignorada
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -3695,6 +3979,7 @@ void setup() {
   WiFi.setAutoReconnect(false);   // nada de reconexao automatica atrapalhando o scan
 
   ultimoInput = millis();
+  logCarregar();   // carrega o historico de eventos salvo na NVM
   espNowLigar();   // ja comeca escutando o ESP-NOW no menu
 }
 
@@ -3743,6 +4028,8 @@ void loop() {
     else if (tela == TERM) termDesenhar();
     else if (tela == QRCODE) qrDesenhar();
     else if (tela == IA) iaDesenhar();
+    else if (tela == LOGS) logsDesenhar();
+    else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
 }

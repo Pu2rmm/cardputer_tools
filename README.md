@@ -30,8 +30,10 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 ## ✨ Destaques
 
 - **Foco defensivo / blue-team** — detecta ataques e mapeia a própria rede, sem nunca atacar.
-- **12 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
+- **14 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
 - **Assistente de IA na nuvem** (Groq) com persona de segurança de redes defensiva.
+- **Histórico de eventos (Logs)** salvo na memória do aparelho (NVM), com data e hora.
+- **Desligamento por software** — desliga o aparelho direto pelo menu.
 - **Atualização OTA pela WiFi** (pelo navegador) — sem cabo e sem botão.
 - **Chat direto entre dois Cardputers** via ESP-NOW, sem internet.
 - **Descanso de tela** com relógio de ponteiros + abertura animada.
@@ -52,7 +54,9 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 | 🖥️ | **Terminal** | Três abas numa só: **Shell** de comandos, **Serial (UART)** pelo Grove, e cliente **Telnet** pela WiFi. |
 | 📱 | **QR Code** | Gera QR Code na tela a partir de texto/URL, com atalhos para rede WiFi e para o repositório. |
 | 🤖 | **Assistente IA** | Pergunta a uma IA na nuvem (Groq) sobre segurança de redes defensiva — resposta direto na tela. Precisa de uma chave de API grátis. |
+| 🗂️ | **Logs** | Histórico de eventos de segurança (deauth, evil twin, aparelho novo), salvo na memória com data/hora. |
 | ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
+| 🔌 | **Desligar** | Desliga o aparelho por software (desligamento real ou sono profundo). |
 
 ## 🖥️ Hardware
 
@@ -128,6 +132,10 @@ A ferramenta de IA usa a **API do Groq** (tem camada grátis). A chave fica num 
 | ![Anti-Tracker BLE](docs/tracker.jpg) | ![Detector de Deauth](docs/deauth.jpg) |
 | **Terminal — Telnet** | **Terminal — Serial** |
 | ![Terminal Telnet](docs/terminal_telnet.jpg) | ![Terminal Serial](docs/terminal_serial.jpg) |
+| **Assistente IA** | **Logs** |
+| ![Assistente IA](docs/ia.jpg) | ![Logs](docs/logs.jpg) |
+| **Sentinela da Rede** | |
+| ![Sentinela da Rede](docs/sentinela.jpg) | |
 
 ## 📝 Licença
 
