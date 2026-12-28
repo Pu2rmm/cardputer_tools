@@ -140,8 +140,8 @@ A ferramenta de IA usa a **API do Groq** (tem camada grátis). A chave fica num 
 | ![Terminal Telnet](docs/terminal_telnet.jpg) | ![Terminal Serial](docs/terminal_serial.jpg) |
 | **Assistente IA** | **Logs** |
 | ![Assistente IA](docs/ia.jpg) | ![Logs](docs/logs.jpg) |
-| **Sentinela da Rede** | |
-| ![Sentinela da Rede](docs/sentinela.jpg) | |
+| **Sentinela da Rede** | **Coordenação entre cards** |
+| ![Sentinela da Rede](docs/sentinela.jpg) | ![Coordenação entre cards](docs/coordenacao.jpg) |
 
 ## 📝 Licença
 
