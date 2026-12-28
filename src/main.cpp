@@ -45,7 +45,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, OTAUP, SHUTD };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, OTAUP, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -119,8 +119,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Atualizar (OTA)", "Desligar"};
-static const int MENU_N = 14;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Atualizar (OTA)", "Desligar"};
+static const int MENU_N = 15;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -3148,6 +3148,218 @@ void offDesenhar() {
 }
 
 // =====================================================================
+//  PAINEL WEB - controle pelo navegador do celular (mesma rede WiFi)
+//  Serve um painel + API JSON. Usa o WiFi salvo no Sentinela.
+// =====================================================================
+enum PnEstado { PN_CONECTANDO, PN_ATIVO, PN_SEMWIFI, PN_ERRO };
+static PnEstado pnEstado = PN_CONECTANDO;
+static WebServer pnServer(80);
+static bool pnServidorNo = false;
+static uint32_t pnConIni = 0;
+static uint32_t pnReqs = 0;
+
+static const char *PN_HTML = R"HTML(
+<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Cardputer Tools</title><style>
+body{font-family:system-ui,sans-serif;background:#070b14;color:#cfe3ff;margin:0;padding:16px}
+h1{font-size:20px;color:#3dd6ff;margin:0 0 2px}
+.sub{color:#7f93b5;font-size:12px;margin-bottom:16px}
+.card{background:#0e1626;border:1px solid #1d2d4a;border-radius:10px;padding:14px;margin-bottom:14px}
+.row{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #152238}
+.row:last-child{border:0}.row b{color:#9fd0ff}
+button{background:#15263f;color:#cfe3ff;border:1px solid #2a4a6a;border-radius:8px;padding:10px 14px;font-size:15px;margin:4px 4px 0 0;cursor:pointer}
+button:active{background:#1d3356}
+.danger{border-color:#7a2230;color:#ff9aa6}
+.hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+#logs{max-height:320px;overflow:auto;background:#060a12;border-radius:6px;padding:2px 10px}
+.log{font-size:13px;padding:7px 2px;border-bottom:1px solid #152238;color:#dce9ff}
+.log:last-child{border:0}
+.tm{color:#7f93b5;font-size:11px}
+.badge{display:inline-block;font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;margin:0 7px}
+.DEAUTH{background:#13364a;color:#5fe0ff}.EVILTWIN{background:#4a2e10;color:#ffb060}.REDE{background:#103a2e;color:#5fe0b0}
+</style></head><body>
+<h1>&#128737; Cardputer Tools</h1><div class=sub id=sub>painel remoto</div>
+<div class=card>
+<div class=row><span>Modelo</span><b id=modelo>-</b></div>
+<div class=row><span>IP</span><b id=ip>-</b></div>
+<div class=row><span>Ligado ha</span><b id=uptime>-</b></div>
+<div class=row><span>Bateria</span><b id=bat>-</b></div>
+<div class=row><span>Eventos</span><b id=nev>-</b></div>
+</div>
+<div class=card>
+<button onclick="cmd('beep')">&#128276; Localizar (bip)</button>
+<button onclick="cmd('reboot')">&#9851; Reiniciar</button>
+<button class=danger onclick="desl()">&#128268; Desligar</button>
+</div>
+<div class=card>
+<div class=hd><b style="color:#9fd0ff">Logs</b>
+<button onclick="if(confirm('Apagar todos os logs?'))cmd('limparlogs')">limpar</button></div>
+<div id=logs></div>
+</div>
+<script>
+async function tick(){try{
+let s=await(await fetch('/api/status')).json();
+modelo.textContent=s.modelo;ip.textContent=s.ip;uptime.textContent=s.uptime;
+bat.textContent=s.bat+'%';nev.textContent=s.eventos;sub.textContent='online';
+let l=await(await fetch('/api/logs')).json();
+logs.innerHTML=l.linhas.length?l.linhas.slice().reverse().map(function(x){var p=x.split('|');var tm=esc(p[1]||''),tp=p[2]||'',ms=esc(p.slice(3).join('|')||x);return '<div class=log><span class=tm>'+tm+'</span><span class="badge '+tp+'">'+tp+'</span>'+ms+'</div>';}).join(''):'<div class=log style="color:#5b6b85">(sem eventos)</div>';
+}catch(e){sub.textContent='sem conexao...';}}
+async function cmd(c){try{await fetch('/api/cmd?c='+c);}catch(e){}tick();}
+function desl(){if(confirm('Desligar o Cardputer?'))cmd('desligar');}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+setInterval(tick,3000);tick();
+</script></body></html>
+)HTML";
+
+void pnRotas() {
+  pnServer.on("/", HTTP_GET, []() { pnReqs++; pnServer.send(200, "text/html", PN_HTML); });
+  pnServer.on("/api/status", HTTP_GET, []() {
+    pnReqs++;
+    uint32_t up = millis() / 1000;
+    char ub[24];
+    snprintf(ub, sizeof(ub), "%luh%02lum", (unsigned long)(up / 3600), (unsigned long)((up % 3600) / 60));
+#ifdef TELA_EXTERNA
+    const char *mod = "Cardputer ADV";
+#else
+    const char *mod = "Cardputer v1.1";
+#endif
+    String out = "{";
+    out += "\"modelo\":\"" + String(mod) + "\",";
+    out += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+    out += "\"uptime\":\"" + String(ub) + "\",";
+    out += "\"bat\":" + String(M5Cardputer.Power.getBatteryLevel()) + ",";
+    out += "\"eventos\":" + String(logQtd());
+    out += "}";
+    pnServer.send(200, "application/json", out);
+  });
+  pnServer.on("/api/logs", HTTP_GET, []() {
+    pnReqs++;
+    std::vector<String> ls = logsLinhas();
+    String out = "{\"linhas\":[";
+    for (size_t i = 0; i < ls.size(); i++) {
+      String l = ls[i];
+      l.replace("\\", "\\\\");
+      l.replace("\"", "\\\"");
+      if (i) out += ",";
+      out += "\"" + l + "\"";
+    }
+    out += "]}";
+    pnServer.send(200, "application/json", out);
+  });
+  pnServer.on("/api/cmd", HTTP_GET, []() {
+    pnReqs++;
+    String c = pnServer.arg("c");
+    if (c == "beep") {
+      M5Cardputer.Speaker.tone(2200, 150);
+    } else if (c == "limparlogs") {
+      logLimpar();
+    } else if (c == "reboot") {
+      pnServer.send(200, "application/json", "{\"ok\":true}");
+      delay(300);
+      ESP.restart();
+      return;
+    } else if (c == "desligar") {
+      pnServer.send(200, "application/json", "{\"ok\":true}");
+      delay(300);
+      desligarAgora();
+      return;
+    }
+    pnServer.send(200, "application/json", "{\"ok\":true}");
+  });
+}
+
+void pnEntrar() {
+  pnEstado = PN_CONECTANDO;
+  pnServidorNo = false;
+  pnReqs = 0;
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (!ss.length()) { pnEstado = PN_SEMWIFI; return; }
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Conectando ao WiFi...", 120, 66);
+  cv.setTextDatum(top_left);
+  flushTela();
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ss.c_str(), pw.c_str());
+  horaSync();
+  pnConIni = millis();
+}
+
+void pnSair() {
+  if (pnServidorNo) { pnServer.stop(); pnServidorNo = false; }
+  WiFi.disconnect(true);
+  delay(40);
+  WiFi.mode(WIFI_STA);
+}
+
+void pnLoop() {
+  if (pnEstado == PN_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) {
+      pnRotas();
+      pnServer.begin();
+      pnServidorNo = true;
+      pnEstado = PN_ATIVO;
+    } else if (millis() - pnConIni > 15000) {
+      pnEstado = PN_ERRO;
+    }
+  } else if (pnServidorNo) {
+    pnServer.handleClient();
+  }
+}
+
+void pnDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0x3DFF);
+  cv.setTextDatum(top_left);
+  cv.drawString("Painel Web", 4, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (pnEstado == PN_SEMWIFI) {
+    cv.setTextColor(TFT_ORANGE);
+    cv.drawString("Sem WiFi salvo.", 8, 44);
+    cv.drawString("Conecte no Sentinela antes.", 8, 64);
+    flushTela();
+    return;
+  }
+  if (pnEstado == PN_CONECTANDO) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.drawString("Conectando ao WiFi...", 8, 54);
+    flushTela();
+    return;
+  }
+  if (pnEstado == PN_ERRO) {
+    cv.setTextColor(TFT_RED);
+    cv.drawString("Falha ao conectar.", 8, 54);
+    flushTela();
+    return;
+  }
+  cv.setTextColor(TFT_GREEN);
+  cv.drawString("Painel no ar!", 8, 26);
+  cv.setTextColor(TFT_WHITE);
+  cv.drawString("No navegador do celular:", 8, 50);
+  cv.setTextColor(0x3DFF);
+  cv.setFont(&fonts::Font4);
+  cv.drawString("http://" + WiFi.localIP().toString(), 8, 70);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.drawString("(mesma rede WiFi)", 8, 98);
+  cv.setTextColor(TFT_DARKGREY);
+  cv.drawString("acessos: " + String(pnReqs), 8, 116);
+  flushTela();
+}
+
+// =====================================================================
 //  ATUALIZAR (OTA) - grava firmware novo pela WiFi, via navegador
 //  Usa o WiFi salvo no Sentinela. Precisa de particao com OTA.
 // =====================================================================
@@ -3509,6 +3721,19 @@ void iconeOff(int cx, int cy, float esc, bool on) {
   cv.drawLine(cx - 1, cy - r - (int)(2 * esc), cx - 1, cy - (int)(2 * esc), cor);
 }
 
+// icone do Painel Web: um celular
+void iconePainel(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0x3DFF : COR_ICONE_FRACO;
+  int w = (int)(9 * esc), h = (int)(15 * esc);
+  if (w < 4) w = 4;
+  if (h < 7) h = 7;
+  cv.drawRoundRect(cx - w, cy - h, 2 * w, 2 * h, (int)(3 * esc), cor);              // corpo
+  cv.drawLine(cx - w + 2, cy - h + (int)(4 * esc), cx + w - 2, cy - h + (int)(4 * esc), cor);  // topo tela
+  cv.drawLine(cx - w + 2, cy + h - (int)(5 * esc), cx + w - 2, cy + h - (int)(5 * esc), cor);  // base tela
+  int br = (int)(1.5 * esc); if (br < 1) br = 1;
+  cv.fillCircle(cx, cy + h - (int)(2 * esc), br, cor);                              // botao home
+}
+
 // icone do Terminal: um monitor com o prompt >_
 void iconeTerminal(int cx, int cy, float esc, bool on) {
   uint16_t cor = on ? TFT_GREEN : COR_ICONE_FRACO;
@@ -3553,6 +3778,7 @@ static const uint16_t corNeon[MENU_N] = {
   0xFFE0,  // QR Code      - amarelo
   0xF81F,  // IA           - magenta
   0x057F,  // Logs         - azul
+  0x3DFF,  // Painel Web   - azul claro
   0xFFFF,  // OTA          - branco
   0xF800,  // Desligar     - vermelho
 };
@@ -3626,7 +3852,8 @@ void menuDesenhar() {
       else if (i == 9) iconeQr(cx, cyc, ei, aceso);
       else if (i == 10) iconeIa(cx, cyc, ei, aceso);
       else if (i == 11) iconeLogs(cx, cyc, ei, aceso);
-      else if (i == 12) iconeOta(cx, cyc, ei, aceso);
+      else if (i == 12) iconePainel(cx, cyc, ei, aceso);
+      else if (i == 13) iconeOta(cx, cyc, ei, aceso);
       else iconeOff(cx, cyc, ei, aceso);
     }
   }
@@ -3677,7 +3904,8 @@ void abrir(int item) {
   else if (item == 9) { espNowDesligar(); tela = QRCODE; qrEntrar(); }
   else if (item == 10) { espNowDesligar(); tela = IA; iaEntrar(); }
   else if (item == 11) { tela = LOGS; logsEntrar(); }   // passivo: mantem a escuta ESP-NOW
-  else if (item == 12) { espNowDesligar(); tela = OTAUP; otEntrar(); }
+  else if (item == 12) { espNowDesligar(); tela = PAINEL; pnEntrar(); }
+  else if (item == 13) { espNowDesligar(); tela = OTAUP; otEntrar(); }
   else { espNowDesligar(); tela = SHUTD; offDesenhar(); }
 }
 
@@ -3691,6 +3919,7 @@ void voltarMenu() {
   else if (tela == TERM) termSair();
   else if (tela == QRCODE) qrSair();
   else if (tela == IA) iaSair();
+  else if (tela == PAINEL) pnSair();
   else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -3776,6 +4005,10 @@ void tratarTeclado() {
     }
     if (tela == SHUTD) {
       if (c == '`') voltarMenu();     // qualquer outra tecla ignorada
+      continue;
+    }
+    if (tela == PAINEL) {
+      if (c == '`') voltarMenu();     // controle e pelo navegador; aqui so sai
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -3996,6 +4229,7 @@ void loop() {
   else if (tela == DNSR) dnLoop();
   else if (tela == TERM) termLoop();
   else if (tela == IA) iaLoop();
+  else if (tela == PAINEL) pnLoop();
   else if (tela == OTAUP) otLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
@@ -4029,6 +4263,7 @@ void loop() {
     else if (tela == QRCODE) qrDesenhar();
     else if (tela == IA) iaDesenhar();
     else if (tela == LOGS) logsDesenhar();
+    else if (tela == PAINEL) pnDesenhar();
     else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
