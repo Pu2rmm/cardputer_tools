@@ -1179,6 +1179,20 @@ void btLoop() {
   btProcessar();
 }
 
+// --- Coordenacao entre os cards (alertas via ESP-NOW) ---
+// declarado aqui porque o Sentinela (abaixo) usa; definido na secao do Chat
+static const uint8_t COORD_MAGIC = 0x01;   // 1o byte marca pacote de coordenacao
+static volatile bool coApareceu = false;
+static volatile char coTexto[80];
+static volatile uint8_t coMac[6];
+static uint32_t coBannerAte = 0, coBeep = 0;
+static String coBannerTxt = "";
+static bool coLigado = true;               // envia alertas p/ o outro card (tecla C)
+void coEnviar(String t);
+void coProcessar();
+void pnChatLigar();      // definida na secao do Painel Web (ESP-NOW no canal do WiFi)
+void espNowDesligar();   // definida na secao do Chat (encerra o ESP-NOW)
+
 // =====================================================================
 //  SENTINELA DA REDE (conecta no WiFi e avisa aparelho novo)
 // =====================================================================
@@ -1199,6 +1213,7 @@ struct Disp {
   IPAddress ip;
   uint32_t visto;
   bool novo;
+  bool presente;    // esta na rede agora? (false = sumiu)
 };
 static std::vector<Disp> snDisp;
 static int snMsel = 0, snMtopo = 0;
@@ -1268,6 +1283,8 @@ void snPrepararMonitor() {
   snEnviando = true;
   snPausado = false;
   snAlerta = 0;
+  coApareceu = false;
+  coBannerAte = 0;
 }
 
 void snRegistrar(ip4_addr_t *ipp, struct eth_addr *eth) {
@@ -1278,17 +1295,30 @@ void snRegistrar(ip4_addr_t *ipp, struct eth_addr *eth) {
   if (zero) return;
   IPAddress ip(ip4_addr1(ipp), ip4_addr2(ipp), ip4_addr3(ipp), ip4_addr4(ipp));
   for (auto &d : snDisp)
-    if (memcmp(d.mac, mac, 6) == 0) { d.visto = millis(); d.ip = ip; return; }
+    if (memcmp(d.mac, mac, 6) == 0) {
+      if (!d.presente && snBaseline) {          // sumiu e voltou
+        snAlerta = millis();
+        logAdd("REDE", "voltou: " + ip.toString());
+        coEnviar("voltou " + ip.toString());
+        if (snSom && millis() - snBeep > 2000) { M5Cardputer.Speaker.tone(2000, 90); snBeep = millis(); }
+      }
+      d.presente = true;
+      d.visto = millis();
+      d.ip = ip;
+      return;
+    }
   if (snDisp.size() >= 40) return;
   Disp d;
   memcpy(d.mac, mac, 6);
   d.ip = ip;
   d.visto = millis();
   d.novo = snBaseline;                // so marca "novo" depois da 1a varredura
+  d.presente = true;
   snDisp.push_back(d);
   if (snBaseline) {
     snAlerta = millis();
     logAdd("REDE", "novo: " + d.ip.toString());
+    coEnviar("novo " + d.ip.toString());
     if (snSom && millis() - snBeep > 2000) { M5Cardputer.Speaker.tone(2400, 90); snBeep = millis(); }
   }
 }
@@ -1323,6 +1353,18 @@ void snSweep() {
     if (etharp_get_entry(i, &ipp, &n, &eth)) snRegistrar(ipp, eth);
   }
   if (snIdx > 254) {
+    // checa quem sumiu da rede (ausente ha mais de 30s)
+    if (snBaseline) {
+      for (auto &d : snDisp) {
+        if (d.presente && millis() - d.visto > 30000) {
+          d.presente = false;
+          snAlerta = millis();
+          logAdd("REDE", "saiu: " + d.ip.toString());
+          coEnviar("saiu " + d.ip.toString());
+          if (snSom && millis() - snBeep > 2000) { M5Cardputer.Speaker.tone(1400, 120); snBeep = millis(); }
+        }
+      }
+    }
     snBaseline = true;
     snPausado = true;
     snProxCiclo = millis() + 8000;    // espera antes de varrer de novo
@@ -1346,6 +1388,7 @@ void snEntrar() {
 }
 
 void snSair() {
+  espNowDesligar();     // encerra a coordenacao (voltarMenu religa no canal do menu)
   WiFi.disconnect();
 }
 
@@ -1374,6 +1417,7 @@ void snTeclado(char c) {
     if (c == ';' && snMsel > 0) snMsel--;
     else if (c == '.' && snMsel < (int)snDisp.size() - 1) snMsel++;
     else if (c == 's' || c == 'S') snSom = !snSom;
+    else if (c == 'c' || c == 'C') coLigado = !coLigado;
     else if (c == 'r' || c == 'R') { snDisp.clear(); snBaseline = false; snIdx = 1; snEnviando = true; snPausado = false; }
   }
 }
@@ -1389,10 +1433,11 @@ void snLoop() {
       prefs.end();
       configTime(-3 * 3600, 0, "pool.ntp.org", "time.google.com");  // fuso de Sao Paulo (UTC-3)
       snPrepararMonitor();
+      pnChatLigar();     // liga o ESP-NOW no canal do WiFi p/ coordenar com o outro card
       snEstado = SN_MONITOR;
     }
     else if (millis() - snConIni > 15000) snEstado = SN_ERRO;
-  } else if (snEstado == SN_MONITOR) snSweep();
+  } else if (snEstado == SN_MONITOR) { snSweep(); coProcessar(); }
 }
 
 void snCabecalho() {
@@ -1504,28 +1549,44 @@ void snDesenhar() {
   cv.fillCircle(207, 7, 4, cor);
   desenharBateria();
   mostrarRot();
+  cv.setTextFont(0);
+  cv.setTextColor(coLigado ? TFT_CYAN : TFT_DARKGREY);   // indicador de coordenacao
+  cv.setTextDatum(top_right);
+  cv.drawString("CO", 168, 3);
+  cv.setFont(&fonts::Font2);
   cv.setTextDatum(top_left);
 
+  bool coAtivo = (millis() < coBannerAte);
   bool alerta = (millis() - snAlerta < 5000) && snBaseline;
   int y = 18;
-  if (alerta) {
+  if (coAtivo) {
+    // alerta vindo do OUTRO card: faixa roxa piscando, ocupa a largura toda
     bool p = (millis() / 300) % 2;
-    cv.fillRect(0, y, 240, 22, p ? 0x8000 : 0x4000);
+    cv.fillRect(0, y, 240, 22, p ? 0x780F : 0x300C);
     cv.setTextColor(TFT_WHITE);
     cv.setTextDatum(middle_left);
-    cv.drawString("! APARELHO NOVO", 6, y + 11);
+    cv.drawString(cortar("! " + coBannerTxt, 232), 6, y + 11);
+    cv.setTextDatum(top_left);
   } else {
-    cv.fillRect(0, y, 240, 22, 0x0200);
-    cv.setTextColor(snBaseline ? TFT_GREEN : TFT_YELLOW);
-    cv.setTextDatum(middle_left);
-    cv.drawString(snBaseline ? "Vigiando a rede" : "Mapeando...", 6, y + 11);
+    if (alerta) {
+      bool p = (millis() / 300) % 2;
+      cv.fillRect(0, y, 240, 22, p ? 0x8000 : 0x4000);
+      cv.setTextColor(TFT_WHITE);
+      cv.setTextDatum(middle_left);
+      cv.drawString("! APARELHO NOVO", 6, y + 11);
+    } else {
+      cv.fillRect(0, y, 240, 22, 0x0200);
+      cv.setTextColor(snBaseline ? TFT_GREEN : TFT_YELLOW);
+      cv.setTextDatum(middle_left);
+      cv.drawString(snBaseline ? "Vigiando a rede" : "Mapeando...", 6, y + 11);
+    }
+    char c[14];
+    snprintf(c, sizeof(c), "%d apar", (int)snDisp.size());
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_right);
+    cv.drawString(c, 236, y + 11);
+    cv.setTextDatum(top_left);
   }
-  char c[14];
-  snprintf(c, sizeof(c), "%d apar", (int)snDisp.size());
-  cv.setTextColor(TFT_WHITE);
-  cv.setTextDatum(middle_right);
-  cv.drawString(c, 236, y + 11);
-  cv.setTextDatum(top_left);
 
   if (snDisp.empty()) {
     cv.setTextColor(TFT_LIGHTGREY);
@@ -1548,9 +1609,10 @@ void snDesenhar() {
     int yy = y0 + i * ALT;
     if (idx == snMsel) cv.fillRect(0, yy, 240, ALT, 0x2945);
     bool ehGw = (d.ip == snGw);
-    cv.setTextColor(d.novo ? TFT_RED : (ehGw ? TFT_CYAN : TFT_WHITE));
+    cv.setTextColor(!d.presente ? 0x528A : (d.novo ? TFT_RED : (ehGw ? TFT_CYAN : TFT_WHITE)));
     cv.setTextDatum(top_left);
-    cv.drawString(d.ip.toString() + (ehGw ? " (roteador)" : (d.novo ? " NOVO" : "")), 4, yy);
+    String tag = !d.presente ? " sumiu" : (ehGw ? " (roteador)" : (d.novo ? " NOVO" : ""));
+    cv.drawString(d.ip.toString() + tag, 4, yy);
     cv.setTextFont(0);
     cv.setTextColor(TFT_DARKGREY);
     char m[20];
@@ -1587,6 +1649,14 @@ String idMac(const uint8_t *m) {
 }
 
 void chOnRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  if (len > 0 && data[0] == COORD_MAGIC) {     // pacote de coordenacao (nao e chat)
+    int n = len - 1; if (n > 79) n = 79; if (n < 0) n = 0;
+    memcpy((void *)coTexto, data + 1, n);
+    coTexto[n] = 0;
+    memcpy((void *)coMac, mac, 6);
+    coApareceu = true;
+    return;
+  }
   uint16_t h = chH, nx = (h + 1) % CHRING;
   if (nx == chT) return;
   ChRx &r = (ChRx &)chRing[h];
@@ -1682,6 +1752,29 @@ void chProcessar() {
     if (chHist.size() > 40) chHist.erase(chHist.begin());
     if (millis() - chBeep > 400) { M5Cardputer.Speaker.tone(2000, 50); chBeep = millis(); }
   }
+}
+
+// envia um alerta de coordenacao para o(s) outro(s) card(s) no mesmo canal
+void coEnviar(String t) {
+  if (!chIniciado || !coLigado) return;
+  if (t.length() > 70) t = t.substring(0, 70);
+  uint8_t pkt[80];
+  pkt[0] = COORD_MAGIC;
+  memcpy(pkt + 1, t.c_str(), t.length());
+  uint8_t bc[6]; memset(bc, 0xFF, 6);
+  esp_now_send(bc, pkt, t.length() + 1);
+}
+
+// mostra o alerta recebido do outro card (banner + beep + log)
+void coProcessar() {
+  if (!coApareceu) return;
+  coApareceu = false;
+  String t = String((const char *)coTexto);
+  String id = idMac((const uint8_t *)coMac);
+  coBannerTxt = t + " (card " + id + ")";
+  coBannerAte = millis() + 6000;
+  if (millis() - coBeep > 500) { M5Cardputer.Speaker.tone(2600, 160); coBeep = millis(); }
+  logAdd("COORD", t + " (card " + id + ")");
 }
 
 void chEnviar() {

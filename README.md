@@ -30,12 +30,15 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 ## ✨ Destaques
 
 - **Foco defensivo / blue-team** — detecta ataques e mapeia a própria rede, sem nunca atacar.
-- **14 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
+- **17 ferramentas** num menu carrossel com **molduras octógono neon** e fundo HUD.
 - **Assistente de IA na nuvem** (Groq) com persona de segurança de redes defensiva.
 - **Histórico de eventos (Logs)** salvo na memória do aparelho (NVM), com data e hora.
 - **Desligamento por software** — desliga o aparelho direto pelo menu.
 - **Atualização OTA pela WiFi** (pelo navegador) — sem cabo e sem botão.
 - **Chat direto entre dois Cardputers** via ESP-NOW, sem internet.
+- **Sentinelas coordenados** — dois cards na mesma rede se avisam por ESP-NOW quando um detecta algo (faixa roxa no card parceiro).
+- **Painel Web (PWA)** — controle pelo navegador do celular, com atalho na tela inicial e nome `.local`.
+- **Verificador de Blindagem e Vigia de Alvos** — mede a resistência das redes a deauth e observa alvos escolhidos.
 - **Descanso de tela** com relógio de ponteiros + abertura animada.
 - Roda no **Cardputer v1.1** e no **Cardputer ADV** (com a tela externa 320×240 do kit).
 
@@ -47,14 +50,17 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 | 🛡️ | **Detector de Deauth** | Em modo promíscuo, avisa quando há ataques de desautenticação por perto. |
 | 👥 | **Detector Evil Twin** | Identifica pontos de acesso falsos (redes "gêmeas" tentando se passar pela real). |
 | 🔵 | **Anti-Tracker BLE** | Varre o Bluetooth atrás de rastreadores (AirTag, Tile, SmartTag) próximos. |
-| 🏠 | **Sentinela da Rede** | Monitora quem está na sua rede (via ARP) e alerta quando aparece aparelho novo. |
+| 🏠 | **Sentinela da Rede** | Monitora quem está na sua rede (via ARP) e alerta quando um aparelho **entra** (novo), **sai** ou **volta**. Com dois cards na mesma rede, um avisa o outro por ESP-NOW (**coordenação**). |
 | 💬 | **Chat ESP-NOW** | Conversa direta entre dois Cardputers, sem WiFi nem internet. |
 | 🔍 | **Scanner de Rede** | Descobre os aparelhos da rede, escaneia portas, identifica serviço, fabricante (OUI) e tipo do dispositivo. |
 | 🌐 | **DNS Resolver** | Resolve domínio → IP e o reverso (IP → nome, via PTR). |
 | 🖥️ | **Terminal** | Três abas numa só: **Shell** de comandos, **Serial (UART)** pelo Grove, e cliente **Telnet** pela WiFi. |
 | 📱 | **QR Code** | Gera QR Code na tela a partir de texto/URL, com atalhos para rede WiFi e para o repositório. |
 | 🤖 | **Assistente IA** | Pergunta a uma IA na nuvem (Groq) sobre segurança de redes defensiva — resposta direto na tela. Precisa de uma chave de API grátis. |
-| 🗂️ | **Logs** | Histórico de eventos de segurança (deauth, evil twin, aparelho novo), salvo na memória com data/hora. |
+| 🗂️ | **Logs** | Histórico de eventos de segurança (deauth, evil twin, aparelho novo/saiu/voltou, alvo visto, coordenação), salvo na memória com data/hora. |
+| 📲 | **Painel Web** | Controle o Cardputer pelo navegador do celular/PC na mesma WiFi — status, comandos, chat e logs. Instala como atalho (PWA) e tem nome `.local` (mDNS). |
+| 🎯 | **Vigia de Alvos** | Lista de observação: marque redes/BSSIDs e seja avisado quando um "alvo" aparecer no ar. |
+| 🔒 | **Verificador de Blindagem** | Classifica as redes ao redor pela resistência a deauth (WPA3 = blindada, WPA2 = vulnerável, aberta = fraca) e aponta a sua. |
 | ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
 | 🔌 | **Desligar** | Desliga o aparelho por software (desligamento real ou sono profundo). |
 
