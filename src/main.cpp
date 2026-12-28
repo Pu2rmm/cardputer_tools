@@ -47,7 +47,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, OTAUP, SHUTD };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -121,8 +121,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Atualizar (OTA)", "Desligar"};
-static const int MENU_N = 16;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Desligar"};
+static const int MENU_N = 17;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -3380,6 +3380,177 @@ void vgDesenhar() {
 }
 
 // =====================================================================
+//  VERIFICADOR DE BLINDAGEM - escaneia e classifica a resistencia a deauth.
+//  WPA3 = blindada (deauth nao funciona); WPA2 = vulneravel se sem PMF;
+//  WEP/aberta = fraca. So analisa e recomenda, nunca ataca nada.
+// =====================================================================
+struct BlRede {
+  String ssid;
+  String bssid;
+  int32_t rssi;
+  uint8_t canal;
+  wifi_auth_mode_t seg;
+  bool minha;
+};
+static std::vector<BlRede> blRedes;
+static bool blEscaneando = false;
+static int blSel = 0, blTopo = 0;
+static uint32_t blUltScan = 0;
+static const uint32_t BL_INTERVALO = 8000;
+
+int blNivel(wifi_auth_mode_t m) {   // 2=blindada  1=vulneravel  0=fraca/aberta
+  switch (m) {
+    case WIFI_AUTH_WPA3_PSK:
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+      return 2;
+    case WIFI_AUTH_WPA2_PSK:
+    case WIFI_AUTH_WPA_WPA2_PSK:
+    case WIFI_AUTH_WPA2_ENTERPRISE:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+void blIniciarScan() {
+  if (blEscaneando) return;
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, true);
+  blEscaneando = true;
+}
+
+void blColetar() {
+  if (!blEscaneando) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  blEscaneando = false;
+  blUltScan = millis();
+  if (n < 0) return;
+  prefs.begin("cfg", true);
+  String minhaSsid = prefs.getString("ssid", "");
+  prefs.end();
+  blRedes.clear();
+  for (int i = 0; i < n; i++) {
+    BlRede r;
+    r.ssid = WiFi.SSID(i);
+    r.bssid = WiFi.BSSIDstr(i);
+    r.rssi = WiFi.RSSI(i);
+    r.canal = WiFi.channel(i);
+    r.seg = WiFi.encryptionType(i);
+    r.minha = (minhaSsid.length() && r.ssid == minhaSsid);
+    blRedes.push_back(r);
+  }
+  WiFi.scanDelete();
+  std::sort(blRedes.begin(), blRedes.end(), [](const BlRede &a, const BlRede &b) {
+    if (a.minha != b.minha) return a.minha;      // minha rede no topo
+    return a.rssi > b.rssi;
+  });
+  if (blSel >= (int)blRedes.size()) blSel = max(0, (int)blRedes.size() - 1);
+}
+
+void blEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  blRedes.clear();
+  blSel = blTopo = 0;
+  blIniciarScan();
+}
+
+void blSair() {
+  WiFi.scanDelete();
+  WiFi.disconnect(true);
+  delay(20);
+  WiFi.mode(WIFI_STA);
+}
+
+void blLoop() {
+  blColetar();
+  if (!blEscaneando && millis() - blUltScan > BL_INTERVALO) blIniciarScan();
+}
+
+void blTeclado(char c) {
+  if (c == ';') { if (blSel > 0) blSel--; }
+  else if (c == '.') { if (blSel < (int)blRedes.size() - 1) blSel++; }
+  else if (c == 'r' || c == 'R') blIniciarScan();
+}
+
+void blDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0x05BF);
+  cv.setTextDatum(top_left);
+  cv.drawString("Blindagem", 4, 0);
+  int vuln = 0;
+  for (auto &r : blRedes) if (blNivel(r.seg) <= 1) vuln++;
+  cv.setTextColor(vuln > 0 ? TFT_ORANGE : TFT_GREEN);
+  cv.setTextDatum(top_right);
+  cv.drawString(String(vuln) + " vulnrv", 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (blEscaneando && blRedes.empty()) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.drawString("Escaneando redes...", 8, 54);
+    flushTela();
+    return;
+  }
+  if (blRedes.empty()) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Nenhuma rede vista.", 8, 54);
+    flushTela();
+    return;
+  }
+
+  const int y0 = 20, lh = 15, maxl = 5;
+  if (blSel < blTopo) blTopo = blSel;
+  if (blSel >= blTopo + maxl) blTopo = blSel - maxl + 1;
+  int y = y0;
+  for (int i = blTopo; i < (int)blRedes.size() && i < blTopo + maxl; i++) {
+    BlRede &r = blRedes[i];
+    if (i == blSel) cv.fillRect(0, y - 1, 240, lh, 0x18E3);
+    int nv = blNivel(r.seg);
+    uint16_t cor = (nv == 2) ? TFT_GREEN : (nv == 1) ? TFT_ORANGE : TFT_RED;
+    const char *tag = (nv == 2) ? "OK " : (nv == 1) ? "!! " : "XX ";
+    cv.setTextColor(cor);
+    cv.setTextDatum(top_left);
+    String nome = r.ssid.length() ? r.ssid : "(oculta)";
+    cv.drawString(cortar(String(r.minha ? "*" : "") + tag + nome, 172), 4, y);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextDatum(top_right);
+    cv.drawString(nomeSeg(r.seg), 236, y);
+    cv.setTextDatum(top_left);
+    y += lh;
+  }
+
+  // caixa de recomendacao da rede selecionada
+  cv.drawRect(0, 97, 240, 36, 0x18E3);
+  if (blSel >= 0 && blSel < (int)blRedes.size()) {
+    BlRede &s = blRedes[blSel];
+    int nv = blNivel(s.seg);
+    cv.setTextColor(TFT_WHITE);
+    if (nv == 2) {
+      cv.drawString("Blindada: deauth nao pega.", 4, 101);
+    } else if (nv == 1) {
+      cv.drawString("Vulneravel a deauth (sem PMF).", 4, 101);
+      cv.setTextColor(TFT_LIGHTGREY);
+      cv.drawString("Ative WPA3 ou PMF no roteador.", 4, 117);
+    } else {
+      cv.drawString("Fraca/aberta: use WPA2 ou mais.", 4, 101);
+    }
+    if (s.minha) {
+      cv.setTextColor(0x05BF);
+      cv.setTextDatum(top_right);
+      cv.drawString("SUA REDE", 236, 117);
+      cv.setTextDatum(top_left);
+    }
+  }
+  flushTela();
+}
+
+// =====================================================================
 //  PAINEL WEB - controle pelo navegador do celular (mesma rede WiFi)
 //  Serve um painel + API JSON. Usa o WiFi salvo no Sentinela.
 // =====================================================================
@@ -4073,6 +4244,21 @@ void iconePainel(int cx, int cy, float esc, bool on) {
   cv.fillCircle(cx, cy + h - (int)(2 * esc), br, cor);                              // botao home
 }
 
+// icone da Blindagem: um escudo com check
+void iconeBlinda(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0x05BF : COR_ICONE_FRACO;
+  int w = (int)(10 * esc), h = (int)(12 * esc);
+  if (w < 4) w = 4;
+  if (h < 6) h = 6;
+  cv.drawLine(cx - w, cy - h, cx + w, cy - h, cor);     // topo
+  cv.drawLine(cx - w, cy - h, cx - w, cy, cor);         // lado esq
+  cv.drawLine(cx + w, cy - h, cx + w, cy, cor);         // lado dir
+  cv.drawLine(cx - w, cy, cx, cy + h, cor);             // ponta esq
+  cv.drawLine(cx + w, cy, cx, cy + h, cor);             // ponta dir
+  cv.drawLine(cx - (int)(4 * esc), cy - (int)(1 * esc), cx - (int)(1 * esc), cy + (int)(3 * esc), cor);  // check /
+  cv.drawLine(cx - (int)(1 * esc), cy + (int)(3 * esc), cx + (int)(5 * esc), cy - (int)(4 * esc), cor);  // check \\.
+}
+
 // icone da Vigia de Alvos: uma mira (alvo)
 void iconeVigia(int cx, int cy, float esc, bool on) {
   uint16_t cor = on ? 0xFD20 : COR_ICONE_FRACO;
@@ -4131,6 +4317,7 @@ static const uint16_t corNeon[MENU_N] = {
   0x057F,  // Logs         - azul
   0x3DFF,  // Painel Web   - azul claro
   0xFD20,  // Vigia        - laranja
+  0x05BF,  // Blindagem    - ciano
   0xFFFF,  // OTA          - branco
   0xF800,  // Desligar     - vermelho
 };
@@ -4206,7 +4393,8 @@ void menuDesenhar() {
       else if (i == 11) iconeLogs(cx, cyc, ei, aceso);
       else if (i == 12) iconePainel(cx, cyc, ei, aceso);
       else if (i == 13) iconeVigia(cx, cyc, ei, aceso);
-      else if (i == 14) iconeOta(cx, cyc, ei, aceso);
+      else if (i == 14) iconeBlinda(cx, cyc, ei, aceso);
+      else if (i == 15) iconeOta(cx, cyc, ei, aceso);
       else iconeOff(cx, cyc, ei, aceso);
     }
   }
@@ -4259,7 +4447,8 @@ void abrir(int item) {
   else if (item == 11) { tela = LOGS; logsEntrar(); }   // passivo: mantem a escuta ESP-NOW
   else if (item == 12) { espNowDesligar(); tela = PAINEL; pnEntrar(); }
   else if (item == 13) { espNowDesligar(); tela = VIGIA; vgEntrar(); }
-  else if (item == 14) { espNowDesligar(); tela = OTAUP; otEntrar(); }
+  else if (item == 14) { espNowDesligar(); tela = BLINDA; blEntrar(); }
+  else if (item == 15) { espNowDesligar(); tela = OTAUP; otEntrar(); }
   else { espNowDesligar(); tela = SHUTD; offDesenhar(); }
 }
 
@@ -4275,6 +4464,7 @@ void voltarMenu() {
   else if (tela == IA) iaSair();
   else if (tela == PAINEL) pnSair();
   else if (tela == VIGIA) vgSair();
+  else if (tela == BLINDA) blSair();
   else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -4370,6 +4560,11 @@ void tratarTeclado() {
     if (tela == VIGIA) {
       if (c == '`') voltarMenu();
       else vgTeclado(c);
+      continue;
+    }
+    if (tela == BLINDA) {
+      if (c == '`') voltarMenu();
+      else blTeclado(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -4593,6 +4788,7 @@ void loop() {
   else if (tela == IA) iaLoop();
   else if (tela == PAINEL) pnLoop();
   else if (tela == VIGIA) vgLoop();
+  else if (tela == BLINDA) blLoop();
   else if (tela == OTAUP) otLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
@@ -4628,6 +4824,7 @@ void loop() {
     else if (tela == LOGS) logsDesenhar();
     else if (tela == PAINEL) pnDesenhar();
     else if (tela == VIGIA) vgDesenhar();
+    else if (tela == BLINDA) blDesenhar();
     else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
