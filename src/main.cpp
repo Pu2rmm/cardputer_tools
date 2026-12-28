@@ -1633,14 +1633,41 @@ void espNowDesligar() {
   chIniciado = false;
 }
 
-// entrar na TELA do chat (o ESP-NOW ja fica ligado por baixo, no menu)
+// Modo do chat: offline (canal 1, sem WiFi) OU conectado (WiFi, canal da rede).
+// O modo conectado deixa o Chat no MESMO canal do Painel Web, entao celular,
+// Chat e Painel conversam todos juntos. Cai no offline se nao houver WiFi salvo.
+enum ChCon { CH_OFF, CH_CONECTANDO, CH_CONECTADO };
+static ChCon chCon = CH_OFF;
+static uint32_t chConIni = 0;
+void pnChatLigar();   // definida na secao do Painel Web (ESP-NOW no canal do WiFi)
+
 void chEntrar() {
-  espNowLigar();
   chInput = "";
+  prefs.begin("cfg", true);
+  String ss = prefs.getString("ssid", "");
+  String pw = prefs.getString("pass", "");
+  prefs.end();
+  if (ss.length()) {
+    espNowDesligar();
+    esp_wifi_set_promiscuous(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ss.c_str(), pw.c_str());
+    chCon = CH_CONECTANDO;
+    chConIni = millis();
+  } else {
+    espNowLigar();          // sem WiFi salvo: modo offline no canal 1
+    chCon = CH_OFF;
+  }
 }
 
-// sair da tela do chat: o ESP-NOW CONTINUA ligado (o menu tambem escuta)
 void chSair() {
+  if (chCon != CH_OFF) {    // estava conectado: encerra e devolve o radio ao menu
+    espNowDesligar();
+    WiFi.disconnect(true);
+    delay(40);
+    WiFi.mode(WIFI_STA);
+    chCon = CH_OFF;
+  }
 }
 
 void chProcessar() {
@@ -1679,6 +1706,17 @@ void chDel() {
 }
 
 void chLoop() {
+  if (chCon == CH_CONECTANDO) {
+    if (WiFi.status() == WL_CONNECTED) {
+      pnChatLigar();          // ESP-NOW no canal do WiFi (igual ao Painel)
+      chCon = CH_CONECTADO;
+    } else if (millis() - chConIni > 10000) {
+      WiFi.disconnect();
+      delay(40);
+      espNowLigar();          // falhou a conexao: cai pro offline canal 1
+      chCon = CH_OFF;
+    }
+  }
   chProcessar();
 }
 
@@ -1688,9 +1726,14 @@ void chDesenhar() {
   cv.setTextColor(TFT_CYAN);
   cv.setTextDatum(top_left);
   cv.drawString("Chat ESP-NOW", 4, 0);
-  cv.setTextColor(chIniciado ? TFT_GREEN : TFT_RED);
   cv.setTextDatum(top_right);
-  cv.drawString("Eu:" + chMeuId, 196, 0);
+  if (chCon == CH_CONECTANDO) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.drawString("conectando...", 196, 0);
+  } else {
+    cv.setTextColor(chIniciado ? TFT_GREEN : TFT_RED);
+    cv.drawString("Eu:" + chMeuId + (chCon == CH_CONECTADO ? " (rede)" : " (local)"), 196, 0);
+  }
   desenharBateria();
   mostrarRot();
   cv.setTextDatum(top_left);
@@ -3183,6 +3226,13 @@ button:active{background:#1d3356}
 .tm{color:#7f93b5;font-size:11px}
 .badge{display:inline-block;font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;margin:0 7px}
 .DEAUTH{background:#13364a;color:#5fe0ff}.EVILTWIN{background:#4a2e10;color:#ffb060}.REDE{background:#103a2e;color:#5fe0b0}
+#chat{max-height:240px;overflow:auto;margin-bottom:8px}
+.m{padding:5px 9px;border-radius:9px;margin:4px 0;max-width:82%;font-size:13px;word-break:break-word}
+.mine{background:#15324a;color:#bfe9ff;margin-left:auto}
+.them{background:#132033;color:#dce9ff}
+.who{font-size:10px;color:#7f93b5;display:block;margin-bottom:1px}
+.in{display:flex;gap:6px}
+.in input{flex:1;background:#060a12;border:1px solid #2a4a6a;border-radius:8px;color:#cfe3ff;padding:9px;font-size:14px}
 </style></head><body>
 <h1>&#128737; Cardputer Tools</h1><div class=sub id=sub>painel remoto</div>
 <div class=card>
@@ -3198,6 +3248,11 @@ button:active{background:#1d3356}
 <button class=danger onclick="desl()">&#128268; Desligar</button>
 </div>
 <div class=card>
+<div class=hd><b style="color:#9fd0ff">&#128172; Chat ESP-NOW</b></div>
+<div id=chat></div>
+<div class=in><input id=msg placeholder="mensagem..." maxlength=180><button onclick="send()">Enviar</button></div>
+</div>
+<div class=card>
 <div class=hd><b style="color:#9fd0ff">Logs</b>
 <button onclick="if(confirm('Apagar todos os logs?'))cmd('limparlogs')">limpar</button></div>
 <div id=logs></div>
@@ -3209,13 +3264,54 @@ modelo.textContent=s.modelo;ip.textContent=s.ip;uptime.textContent=s.uptime;
 bat.textContent=s.bat+'%';nev.textContent=s.eventos;sub.textContent='online';
 let l=await(await fetch('/api/logs')).json();
 logs.innerHTML=l.linhas.length?l.linhas.slice().reverse().map(function(x){var p=x.split('|');var tm=esc(p[1]||''),tp=p[2]||'',ms=esc(p.slice(3).join('|')||x);return '<div class=log><span class=tm>'+tm+'</span><span class="badge '+tp+'">'+tp+'</span>'+ms+'</div>';}).join(''):'<div class=log style="color:#5b6b85">(sem eventos)</div>';
+chatTick();
 }catch(e){sub.textContent='sem conexao...';}}
 async function cmd(c){try{await fetch('/api/cmd?c='+c);}catch(e){}tick();}
 function desl(){if(confirm('Desligar o Cardputer?'))cmd('desligar');}
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+async function chatTick(){try{let c=await(await fetch('/api/chat')).json();chat.innerHTML=c.msgs.map(function(x){return '<div class="m '+(x.meu?'mine':'them')+'"><span class=who>'+esc(x.quem)+'</span>'+esc(x.txt)+'</div>';}).join('');chat.scrollTop=chat.scrollHeight;}catch(e){}}
+async function send(){var t=msg.value.trim();if(!t)return;msg.value='';try{await fetch('/api/chat/send?m='+encodeURIComponent(t));}catch(e){}chatTick();}
+document.addEventListener('keydown',function(e){if(e.key=='Enter'&&document.activeElement===msg)send();});
 setInterval(tick,3000);tick();
 </script></body></html>
 )HTML";
+
+// liga o ESP-NOW SEM derrubar o WiFi (usa o canal atual do STA, nao força canal 1)
+// assim o Chat funciona dentro do Painel. Os dois Cardputers precisam estar no
+// Painel (mesma rede WiFi = mesmo canal) para conversarem.
+void pnChatLigar() {
+  WiFi.setSleep(false);     // desliga o power-save do WiFi, senao o ESP-NOW perde o que chega
+  if (chIniciado) return;
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  chMeuId = idMac(mac);
+  chT = chH;
+  if (esp_now_init() == ESP_OK) {
+    esp_now_register_recv_cb(chOnRecv);
+    esp_now_peer_info_t p;
+    memset(&p, 0, sizeof(p));
+    memset(p.peer_addr, 0xFF, 6);
+    p.channel = 0;          // 0 = canal atual (o do WiFi), nao força o canal 1
+    p.encrypt = false;
+    esp_now_add_peer(&p);
+    chIniciado = true;
+  }
+}
+
+void pnChatEnviar(String t) {
+  t.trim();
+  if (!t.length() || !chIniciado) return;
+  if (t.length() > 180) t = t.substring(0, 180);
+  uint8_t bc[6];
+  memset(bc, 0xFF, 6);
+  esp_now_send(bc, (const uint8_t *)t.c_str(), t.length() + 1);
+  ChLinha l;
+  l.quem = "voce (cel)";
+  l.txt = t;
+  l.meu = true;
+  chHist.push_back(l);
+  if (chHist.size() > 40) chHist.erase(chHist.begin());
+}
 
 void pnRotas() {
   pnServer.on("/", HTTP_GET, []() { pnReqs++; pnServer.send(200, "text/html", PN_HTML); });
@@ -3293,6 +3389,24 @@ void pnRotas() {
     }
     pnServer.send(200, "application/json", "{\"ok\":true}");
   });
+  pnServer.on("/api/chat", HTTP_GET, []() {
+    pnReqs++;
+    String out = "{\"msgs\":[";
+    for (size_t i = 0; i < chHist.size(); i++) {
+      String q = chHist[i].quem, t = chHist[i].txt;
+      q.replace("\\", "\\\\"); q.replace("\"", "\\\"");
+      t.replace("\\", "\\\\"); t.replace("\"", "\\\"");
+      if (i) out += ",";
+      out += "{\"quem\":\"" + q + "\",\"txt\":\"" + t + "\",\"meu\":" + (chHist[i].meu ? "true" : "false") + "}";
+    }
+    out += "]}";
+    pnServer.send(200, "application/json", out);
+  });
+  pnServer.on("/api/chat/send", HTTP_GET, []() {
+    pnReqs++;
+    pnChatEnviar(pnServer.arg("m"));
+    pnServer.send(200, "application/json", "{\"ok\":true}");
+  });
 }
 
 void pnEntrar() {
@@ -3320,6 +3434,7 @@ void pnEntrar() {
 
 void pnSair() {
   if (pnServidorNo) { pnServer.stop(); pnServidorNo = false; MDNS.end(); }
+  espNowDesligar();           // encerra o ESP-NOW (voltarMenu religa no modo normal)
   WiFi.disconnect(true);
   delay(40);
   WiFi.mode(WIFI_STA);
@@ -3336,6 +3451,7 @@ void pnLoop() {
       MDNS.begin("cardputer-v11");
 #endif
       MDNS.addService("http", "tcp", 80);
+      pnChatLigar();          // ESP-NOW ativo dentro do painel (chat pelo celular)
       pnServidorNo = true;
       pnEstado = PN_ATIVO;
     } else if (millis() - pnConIni > 15000) {
@@ -4261,6 +4377,7 @@ void loop() {
   else if (tela == ETWIN) etLoop();
   else if (tela == BTRACK) btLoop();
   else if (tela == SENT) snLoop();
+  else if (tela == CHAT) chLoop();
   else if (tela == NETSCAN) nsLoop();
   else if (tela == DNSR) dnLoop();
   else if (tela == TERM) termLoop();
@@ -4272,7 +4389,7 @@ void loop() {
   if (chIniciado) {
     bool chegou = (chT != chH);
     chProcessar();
-    if (chegou && (descanso || tela != CHAT)) {
+    if (chegou && (descanso || tela != CHAT) && tela != PAINEL) {
       descanso = false;
       if (tela != CHAT) { tela = CHAT; chInput = ""; }
       ultimoInput = millis();
