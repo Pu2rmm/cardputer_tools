@@ -47,7 +47,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, OTAUP, SHUTD };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, OTAUP, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -121,8 +121,8 @@ void flushTela() {
 // menu
 static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
 static float menuPos = 0;             // posicao animada do carrossel
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Atualizar (OTA)", "Desligar"};
-static const int MENU_N = 15;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Atualizar (OTA)", "Desligar"};
+static const int MENU_N = 16;
 static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
 
 // ---------------------------------------------------------------------
@@ -3193,6 +3193,193 @@ void offDesenhar() {
 }
 
 // =====================================================================
+//  VIGIA DE ALVOS - watchlist de redes WiFi. Marque alvos na tela (ENTER)
+//  e o aparelho bipa + registra no log quando um alvo aparece. Defesa pura:
+//  so observa e avisa, nunca ataca nem interfere em nada.
+// =====================================================================
+struct VgRede {
+  String ssid;
+  String bssid;
+  int32_t rssi;
+  uint8_t canal;
+  bool vigiado;
+};
+static std::vector<VgRede> vgRedes;
+static std::vector<String> vgLista;       // alvos vigiados: "BSSID|SSID"
+static std::vector<String> vgPresAntes;   // BSSIDs vigiados presentes no scan anterior
+static bool vgCarregado = false;
+static bool vgEscaneando = false;
+static int vgSel = 0, vgTopo = 0;
+static uint32_t vgUltScan = 0;
+static const uint32_t VG_INTERVALO = 6000;
+
+void vgCarregar() {
+  vgLista.clear();
+  prefs.begin("vigia", true);
+  String d = prefs.getString("data", "");
+  prefs.end();
+  int s = 0;
+  for (int i = 0; i <= (int)d.length(); i++) {
+    if (i == (int)d.length() || d[i] == '\n') {
+      if (i > s) vgLista.push_back(d.substring(s, i));
+      s = i + 1;
+    }
+  }
+  vgCarregado = true;
+}
+
+void vgSalvar() {
+  String d = "";
+  for (size_t i = 0; i < vgLista.size(); i++) { if (i) d += "\n"; d += vgLista[i]; }
+  prefs.begin("vigia", false);
+  prefs.putString("data", d);
+  prefs.end();
+}
+
+int vgIdxBssid(const String &b) {
+  for (size_t i = 0; i < vgLista.size(); i++)
+    if (vgLista[i].startsWith(b + "|")) return (int)i;
+  return -1;
+}
+
+void vgIniciarScan() {
+  if (vgEscaneando) return;
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, true);
+  vgEscaneando = true;
+}
+
+void vgColetar() {
+  if (!vgEscaneando) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  vgEscaneando = false;
+  vgUltScan = millis();
+  if (n < 0) return;
+
+  vgRedes.clear();
+  for (int i = 0; i < n; i++) {
+    VgRede r;
+    r.ssid = WiFi.SSID(i);
+    r.bssid = WiFi.BSSIDstr(i);
+    r.rssi = WiFi.RSSI(i);
+    r.canal = WiFi.channel(i);
+    r.vigiado = (vgIdxBssid(r.bssid) >= 0);
+    vgRedes.push_back(r);
+  }
+  WiFi.scanDelete();
+  std::sort(vgRedes.begin(), vgRedes.end(), [](const VgRede &a, const VgRede &b) {
+    if (a.vigiado != b.vigiado) return a.vigiado;   // vigiados no topo
+    return a.rssi > b.rssi;
+  });
+
+  // alerta quando um alvo aparece (vigiado presente agora, ausente no scan anterior)
+  std::vector<String> presAgora;
+  for (auto &r : vgRedes) if (r.vigiado) {
+    presAgora.push_back(r.bssid);
+    bool estava = false;
+    for (auto &b : vgPresAntes) if (b == r.bssid) { estava = true; break; }
+    if (!estava) {
+      M5Cardputer.Speaker.tone(2600, 130);
+      logAdd("VIGIA", "alvo visto: " + (r.ssid.length() ? r.ssid : r.bssid));
+    }
+  }
+  vgPresAntes = presAgora;
+
+  if (vgSel >= (int)vgRedes.size()) vgSel = max(0, (int)vgRedes.size() - 1);
+}
+
+void vgEntrar() {
+  if (!vgCarregado) vgCarregar();
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  vgRedes.clear();
+  vgPresAntes.clear();
+  vgSel = vgTopo = 0;
+  vgIniciarScan();
+}
+
+void vgSair() {
+  WiFi.scanDelete();
+  WiFi.disconnect(true);
+  delay(20);
+  WiFi.mode(WIFI_STA);
+}
+
+void vgLoop() {
+  vgColetar();
+  if (!vgEscaneando && millis() - vgUltScan > VG_INTERVALO) vgIniciarScan();
+}
+
+void vgToggle() {   // ENTER: marca/desmarca o alvo selecionado
+  if (vgSel < 0 || vgSel >= (int)vgRedes.size()) return;
+  VgRede &r = vgRedes[vgSel];
+  int idx = vgIdxBssid(r.bssid);
+  if (idx >= 0) vgLista.erase(vgLista.begin() + idx);
+  else vgLista.push_back(r.bssid + "|" + r.ssid);
+  vgSalvar();
+  for (auto &x : vgRedes) x.vigiado = (vgIdxBssid(x.bssid) >= 0);
+}
+
+void vgTeclado(char c) {
+  if (c == ';') { if (vgSel > 0) vgSel--; }
+  else if (c == '.') { if (vgSel < (int)vgRedes.size() - 1) vgSel++; }
+  else if (c == 'r' || c == 'R') vgIniciarScan();
+}
+
+void vgDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0xFD20);
+  cv.setTextDatum(top_left);
+  cv.drawString("Vigia de Alvos", 4, 0);
+  int npres = 0;
+  for (auto &r : vgRedes) if (r.vigiado) npres++;
+  cv.setTextColor(npres > 0 ? TFT_GREEN : TFT_LIGHTGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString(String((int)vgLista.size()) + " alvos/" + String(npres) + " on", 196, 0);
+  desenharBateria();
+  mostrarRot();
+  cv.setTextDatum(top_left);
+
+  if (vgEscaneando && vgRedes.empty()) {
+    cv.setTextColor(TFT_YELLOW);
+    cv.drawString("Escaneando redes...", 8, 54);
+    flushTela();
+    return;
+  }
+  if (vgRedes.empty()) {
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("Nenhuma rede vista.", 8, 54);
+    flushTela();
+    return;
+  }
+
+  const int y0 = 20, lh = 15, maxl = 6;
+  if (vgSel < vgTopo) vgTopo = vgSel;
+  if (vgSel >= vgTopo + maxl) vgTopo = vgSel - maxl + 1;
+  int y = y0;
+  for (int i = vgTopo; i < (int)vgRedes.size() && i < vgTopo + maxl; i++) {
+    VgRede &r = vgRedes[i];
+    if (i == vgSel) cv.fillRect(0, y - 1, 240, lh, 0x18E3);
+    cv.setTextColor(r.vigiado ? 0xFD20 : TFT_WHITE);
+    cv.setTextDatum(top_left);
+    String nome = r.ssid.length() ? r.ssid : "(oculta)";
+    cv.drawString(cortar(String(r.vigiado ? "[V] " : "    ") + nome, 178), 4, y);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.setTextDatum(top_right);
+    cv.drawString(String(r.rssi) + "dBm", 236, y);
+    cv.setTextDatum(top_left);
+    y += lh;
+  }
+  cv.setTextColor(TFT_DARKGREY);
+  cv.drawString(cortar("ENTER=vigia  ;/. move  R=rescan", 236), 4, 118);
+  flushTela();
+}
+
+// =====================================================================
 //  PAINEL WEB - controle pelo navegador do celular (mesma rede WiFi)
 //  Serve um painel + API JSON. Usa o WiFi salvo no Sentinela.
 // =====================================================================
@@ -3886,6 +4073,18 @@ void iconePainel(int cx, int cy, float esc, bool on) {
   cv.fillCircle(cx, cy + h - (int)(2 * esc), br, cor);                              // botao home
 }
 
+// icone da Vigia de Alvos: uma mira (alvo)
+void iconeVigia(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0xFD20 : COR_ICONE_FRACO;
+  int r = (int)(11 * esc);
+  if (r < 5) r = 5;
+  cv.drawCircle(cx, cy, r, cor);
+  cv.drawCircle(cx, cy, r / 2, cor);
+  cv.drawLine(cx - r - (int)(2 * esc), cy, cx + r + (int)(2 * esc), cy, cor);
+  cv.drawLine(cx, cy - r - (int)(2 * esc), cx, cy + r + (int)(2 * esc), cor);
+  cv.fillCircle(cx, cy, (int)(1.5 * esc) >= 1 ? (int)(1.5 * esc) : 1, cor);
+}
+
 // icone do Terminal: um monitor com o prompt >_
 void iconeTerminal(int cx, int cy, float esc, bool on) {
   uint16_t cor = on ? TFT_GREEN : COR_ICONE_FRACO;
@@ -3931,6 +4130,7 @@ static const uint16_t corNeon[MENU_N] = {
   0xF81F,  // IA           - magenta
   0x057F,  // Logs         - azul
   0x3DFF,  // Painel Web   - azul claro
+  0xFD20,  // Vigia        - laranja
   0xFFFF,  // OTA          - branco
   0xF800,  // Desligar     - vermelho
 };
@@ -4005,7 +4205,8 @@ void menuDesenhar() {
       else if (i == 10) iconeIa(cx, cyc, ei, aceso);
       else if (i == 11) iconeLogs(cx, cyc, ei, aceso);
       else if (i == 12) iconePainel(cx, cyc, ei, aceso);
-      else if (i == 13) iconeOta(cx, cyc, ei, aceso);
+      else if (i == 13) iconeVigia(cx, cyc, ei, aceso);
+      else if (i == 14) iconeOta(cx, cyc, ei, aceso);
       else iconeOff(cx, cyc, ei, aceso);
     }
   }
@@ -4057,7 +4258,8 @@ void abrir(int item) {
   else if (item == 10) { espNowDesligar(); tela = IA; iaEntrar(); }
   else if (item == 11) { tela = LOGS; logsEntrar(); }   // passivo: mantem a escuta ESP-NOW
   else if (item == 12) { espNowDesligar(); tela = PAINEL; pnEntrar(); }
-  else if (item == 13) { espNowDesligar(); tela = OTAUP; otEntrar(); }
+  else if (item == 13) { espNowDesligar(); tela = VIGIA; vgEntrar(); }
+  else if (item == 14) { espNowDesligar(); tela = OTAUP; otEntrar(); }
   else { espNowDesligar(); tela = SHUTD; offDesenhar(); }
 }
 
@@ -4072,6 +4274,7 @@ void voltarMenu() {
   else if (tela == QRCODE) qrSair();
   else if (tela == IA) iaSair();
   else if (tela == PAINEL) pnSair();
+  else if (tela == VIGIA) vgSair();
   else if (tela == OTAUP) otSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
@@ -4119,6 +4322,7 @@ void tratarTeclado() {
     else if (tela == TERM) termEnter();
     else if (tela == QRCODE) qrEnter();
     else if (tela == IA) iaPerguntar();
+    else if (tela == VIGIA) vgToggle();
     else if (tela == SHUTD) desligarAgora();
     return;
   }
@@ -4161,6 +4365,11 @@ void tratarTeclado() {
     }
     if (tela == PAINEL) {
       if (c == '`') voltarMenu();     // controle e pelo navegador; aqui so sai
+      continue;
+    }
+    if (tela == VIGIA) {
+      if (c == '`') voltarMenu();
+      else vgTeclado(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -4383,6 +4592,7 @@ void loop() {
   else if (tela == TERM) termLoop();
   else if (tela == IA) iaLoop();
   else if (tela == PAINEL) pnLoop();
+  else if (tela == VIGIA) vgLoop();
   else if (tela == OTAUP) otLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
@@ -4417,6 +4627,7 @@ void loop() {
     else if (tela == IA) iaDesenhar();
     else if (tela == LOGS) logsDesenhar();
     else if (tela == PAINEL) pnDesenhar();
+    else if (tela == VIGIA) vgDesenhar();
     else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
