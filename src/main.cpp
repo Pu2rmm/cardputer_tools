@@ -119,11 +119,10 @@ void flushTela() {
 }
 
 // menu
-static int menuAlvo = 0;              // alvo continuo (sem limite) -> carrossel infinito
-static float menuPos = 0;             // posicao animada do carrossel
+static int deskSel = 0;               // icone selecionado no desktop (0..MENU_N-1)
 static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Desligar"};
 static const int MENU_N = 17;
-static int menuSelAtual() { return ((menuAlvo % MENU_N) + MENU_N) % MENU_N; }
+static int menuSelAtual() { return deskSel; }
 
 // ---------------------------------------------------------------------
 // Utilitarios comuns
@@ -4424,104 +4423,130 @@ void desenharOctagono(int cx, int cy, int r, uint16_t cor) {
     cv.drawLine(px[k], py[k], px[(k + 1) % 8], py[(k + 1) % 8], cor);
 }
 
-void menuDesenhar() {
-  cv.setSwapBytes(true);
-  cv.pushImage(0, 0, 240, 135, menuBg);   // fundo HUD (circuito + globo)
-  cv.setSwapBytes(false);
-  cv.fillRect(0, 0, 240, 16, 0x1082);
+// ================= DESKTOP (tela inicial estilo SO) =================
+// nomes curtos p/ caber embaixo de cada icone na grade
+static const char *deskNome[MENU_N] = {
+  "Radar","Deauth","E.Twin","Track","Sentin","Chat","Scanner","DNS",
+  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Off"
+};
+
+#define DESK_COLS 5
+#define DESK_ROWS 2
+#define DESK_PP   (DESK_COLS * DESK_ROWS)   // 10 icones por pagina
+
+// chama o icone certo pela posicao (reaproveita os icones do carrossel)
+void deskIcone(int i, int cx, int cy, float esc, bool on) {
+  switch (i) {
+    case 0:  iconeRadar(cx, cy, esc, on); break;
+    case 1:  iconeDeauth(cx, cy, esc, on); break;
+    case 2:  iconeEvilTwin(cx, cy, esc, on); break;
+    case 3:  iconeTracker(cx, cy, esc, on); break;
+    case 4:  iconeSentinela(cx, cy, esc, on); break;
+    case 5:  iconeChat(cx, cy, esc, on); break;
+    case 6:  iconeScanner(cx, cy, esc, on); break;
+    case 7:  iconeDns(cx, cy, esc, on); break;
+    case 8:  iconeTerminal(cx, cy, esc, on); break;
+    case 9:  iconeQr(cx, cy, esc, on); break;
+    case 10: iconeIa(cx, cy, esc, on); break;
+    case 11: iconeLogs(cx, cy, esc, on); break;
+    case 12: iconePainel(cx, cy, esc, on); break;
+    case 13: iconeVigia(cx, cy, esc, on); break;
+    case 14: iconeBlinda(cx, cy, esc, on); break;
+    case 15: iconeOta(cx, cy, esc, on); break;
+    default: iconeOff(cx, cy, esc, on); break;
+  }
+}
+
+// papel de parede desenhado na hora (degrade + grade HUD) - barato de RAM
+void deskFundo() {
+  for (int y = 0; y < 135; y++) {
+    int t = y * 255 / 135;
+    uint16_t cor = cv.color565(4, 6 + t / 20, 14 + t / 12);   // azul escuro -> quase preto
+    cv.drawFastHLine(0, y, 240, cor);
+  }
+  uint16_t grid = cv.color565(14, 24, 38);                    // grade bem fraca
+  for (int x = 0; x <= 240; x += 24) cv.drawFastVLine(x, 0, 119, grid);
+  for (int y = 0; y <= 119; y += 24) cv.drawFastHLine(0, y, 240, grid);
+  // marca d'agua: escudo leve no centro
+  uint16_t sc = cv.color565(20, 34, 50);
+  int ex = 120, ey = 56, ew = 26, eh = 34;
+  cv.drawLine(ex - ew, ey - eh / 2, ex + ew, ey - eh / 2, sc);
+  cv.drawLine(ex - ew, ey - eh / 2, ex - ew, ey + 2, sc);
+  cv.drawLine(ex + ew, ey - eh / 2, ex + ew, ey + 2, sc);
+  cv.drawLine(ex - ew, ey + 2, ex, ey + eh / 2, sc);
+  cv.drawLine(ex + ew, ey + 2, ex, ey + eh / 2, sc);
+}
+
+// barra de tarefas (nome + relogio de uptime + bateria)
+void deskTaskbar() {
+  int ty = 119;
+  cv.fillRect(0, ty, 240, 16, cv.color565(10, 16, 28));
+  cv.drawFastHLine(0, ty, 240, cv.color565(30, 90, 130));     // linha neon no topo
+  cv.fillTriangle(6, ty + 3, 12, ty + 3, 9, ty + 13, TFT_CYAN);   // escudo mini
+  cv.setTextFont(0);
   cv.setTextColor(TFT_CYAN);
-  cv.setTextDatum(top_left);
-  cv.drawString("Cardputer Tools", 4, 0);
-  desenharBateria();
-  mostrarRot();
+  cv.setTextDatum(middle_left);
+  cv.drawString("Cardputer Tools", 18, ty + 8);
+  uint32_t s = millis() / 1000;                               // uptime (igual AdvanceOS)
+  char rel[12];
+  snprintf(rel, sizeof(rel), "%lu:%02lu:%02lu",
+           (unsigned long)(s / 3600), (unsigned long)((s / 60) % 60), (unsigned long)(s % 60));
+  cv.setTextColor(TFT_LIGHTGREY);
+  cv.setTextDatum(middle_right);
+  cv.drawString(rel, 196, ty + 8);
+  int bat = M5Cardputer.Power.getBatteryLevel();
+  if (bat >= 0) {
+    cv.drawRect(216, ty + 4, 16, 8, TFT_LIGHTGREY);
+    cv.fillRect(232, ty + 6, 2, 4, TFT_LIGHTGREY);
+    int w = map(constrain(bat, 0, 100), 0, 100, 0, 14);
+    cv.fillRect(217, ty + 5, w, 6, bat > 20 ? TFT_GREEN : TFT_RED);
+  }
+}
 
-  // desliza suave em direcao ao alvo (continuo = giro infinito)
-  menuPos += (menuAlvo - menuPos) * 0.28f;
-  if (fabsf(menuAlvo - menuPos) < 0.01f) menuPos = menuAlvo;
+void menuDesenhar() {
+  deskFundo();
 
-  const int cyc = 56;          // centro vertical dos icones
-  const int espaco = 120;      // distancia entre os itens
-  int centralK = (int)lroundf(menuPos);
+  int nPag = (MENU_N + DESK_PP - 1) / DESK_PP;
+  int pag = deskSel / DESK_PP;
+  int base = pag * DESK_PP;
+  const int cellW = 48;                  // 240 / 5 colunas
+  const int rowY[DESK_ROWS] = {36, 86};  // centro vertical de cada linha
 
-  // janela de slots ao redor do centro; item logico = k modulo N (repete dos dois lados)
-  for (int ordem = 0; ordem < 2; ordem++) {
-    for (int k = centralK - 2; k <= centralK + 2; k++) {
-      bool aceso = (k == centralK);
-      if ((ordem == 0 && aceso) || (ordem == 1 && !aceso)) continue;
+  for (int s = base; s < base + DESK_PP && s < MENU_N; s++) {
+    int idx = s - base;
+    int col = idx % DESK_COLS, row = idx / DESK_COLS;
+    int cx = col * cellW + cellW / 2;
+    int cy = rowY[row];
+    bool on = (s == deskSel);
 
-      int i = ((k % MENU_N) + MENU_N) % MENU_N;
-      float dist = fabsf(k - menuPos);
-      float esc = 1.0f - constrain(dist, 0.0f, 1.0f) * 0.42f;
-      int cx = 120 + (int)((k - menuPos) * espaco);
-      if (cx < -40 || cx > 280) continue;
-
-      int boxR = (int)(30 * esc);
-      uint16_t cor = corNeon[i];
-      uint16_t dim = (cor >> 1) & 0x7BEF;   // versao escura p/ simular brilho (halo)
-
-      if (aceso) {                          // glow neon atras do icone selecionado
-        uint16_t gOut = (cor >> 3) & 0x18E3;   // 1/8 - halo externo suave
-        uint16_t gIn = (cor >> 2) & 0x39E7;    // 1/4 - nucleo mais aceso
-        cv.fillCircle(cx, cyc, boxR - 2, gOut);
-        cv.fillCircle(cx, cyc, boxR / 2, gIn);
-      }
-
-      desenharOctagono(cx, cyc, boxR, dim);
-      desenharOctagono(cx, cyc, boxR - 1, cor);
-      if (aceso)   // reforca o selecionado (borda neon mais grossa)
-        desenharOctagono(cx, cyc, boxR - 2, cor);
-
-      float ei = esc * 0.76f;   // icone um pouco menor que a caixa
-      if (i == 0) iconeRadar(cx, cyc, ei, aceso);
-      else if (i == 1) iconeDeauth(cx, cyc, ei, aceso);
-      else if (i == 2) iconeEvilTwin(cx, cyc, ei, aceso);
-      else if (i == 3) iconeTracker(cx, cyc, ei, aceso);
-      else if (i == 4) iconeSentinela(cx, cyc, ei, aceso);
-      else if (i == 5) iconeChat(cx, cyc, ei, aceso);
-      else if (i == 6) iconeScanner(cx, cyc, ei, aceso);
-      else if (i == 7) iconeDns(cx, cyc, ei, aceso);
-      else if (i == 8) iconeTerminal(cx, cyc, ei, aceso);
-      else if (i == 9) iconeQr(cx, cyc, ei, aceso);
-      else if (i == 10) iconeIa(cx, cyc, ei, aceso);
-      else if (i == 11) iconeLogs(cx, cyc, ei, aceso);
-      else if (i == 12) iconePainel(cx, cyc, ei, aceso);
-      else if (i == 13) iconeVigia(cx, cyc, ei, aceso);
-      else if (i == 14) iconeBlinda(cx, cyc, ei, aceso);
-      else if (i == 15) iconeOta(cx, cyc, ei, aceso);
-      else iconeOff(cx, cyc, ei, aceso);
+    if (on) {                            // realce atras do icone selecionado
+      uint16_t cor = corNeon[s];
+      cv.fillRoundRect(cx - 22, cy - 22, 44, 42, 6, (cor >> 3) & 0x18E3);
+      cv.drawRoundRect(cx - 22, cy - 22, 44, 42, 6, cor);
     }
+    deskIcone(s, cx, cy - 4, 0.60f, on);
+
+    cv.setTextFont(0);
+    cv.setTextColor(on ? TFT_WHITE : cv.color565(150, 160, 180));
+    cv.setTextDatum(middle_center);
+    cv.drawString(deskNome[s], cx, cy + 15);
   }
 
-  int sel = menuSelAtual();
+  for (int p = 0; p < nPag; p++)         // indicador de pagina
+    cv.fillCircle(120 - (nPag - 1) * 5 + p * 10, 112, 2, p == pag ? TFT_WHITE : TFT_DARKGREY);
 
-  // setas laterais (sempre visiveis, pois gira infinito)
-  cv.setTextColor(TFT_LIGHTGREY);
-  cv.setTextDatum(middle_left);
-  cv.drawString("<", 4, cyc);
-  cv.setTextDatum(middle_right);
-  cv.drawString(">", 236, cyc);
-
-  // nome do item central
-  cv.setTextColor(TFT_WHITE);
-  cv.setTextDatum(middle_center);
-  cv.drawString(menuItens[sel], 120, 100);
-
-  // bolinhas indicadoras
-  float x0 = 120 - (MENU_N - 1) * 6.0f;
-  for (int i = 0; i < MENU_N; i++)
-    cv.fillCircle((int)(x0 + i * 12), 116, 2, i == sel ? TFT_WHITE : TFT_DARKGREY);
-
-  cv.setTextColor(TFT_DARKGREY);
-  cv.setTextDatum(bottom_center);
-  cv.drawString("<  >  mover     ENTER  abrir", 120, 133);
+  deskTaskbar();
   cv.setTextDatum(top_left);
+  cv.setFont(&fonts::Font2);
   flushTela();
 }
 
 void menuTeclado(char c) {
-  // carrossel infinito: esquerda (,) e direita (/), sem parar nas pontas
-  if (c == ',' || c == ';') menuAlvo--;
-  else if (c == '/' || c == '.') menuAlvo++;
+  // navegacao em grade: setas movem o icone selecionado
+  if (c == ',') { if (deskSel > 0) deskSel--; }                             // esquerda
+  else if (c == '/') { if (deskSel < MENU_N - 1) deskSel++; }               // direita
+  else if (c == ';') { if (deskSel - DESK_COLS >= 0) deskSel -= DESK_COLS; }   // cima
+  else if (c == '.') { if (deskSel + DESK_COLS < MENU_N) deskSel += DESK_COLS; } // baixo
 }
 
 void abrir(int item) {
