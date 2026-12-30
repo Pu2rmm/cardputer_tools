@@ -25,6 +25,8 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include <esp_sleep.h>
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include <ESPmDNS.h>
 #include "secrets.h"
 #include "icon_png.h"
@@ -3269,17 +3271,54 @@ void desligarAgora() {
   esp_deep_sleep_start();
 }
 
+static int offSel = 0;   // 0 = Desligar, 1 = Voltar ao Launcher
+
+// reinicia bootando a particao do M5Launcher (app0/test) -> cai na tela de selecao,
+// sem precisar de cabo (resolve o ESC-no-boot que nao funciona no ADV)
+void voltarAoLauncher() {
+  cv.fillSprite(TFT_BLACK);
+  cv.setFont(&fonts::Font4);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(middle_center);
+  cv.drawString("Voltando ao", 120, 44);
+  cv.drawString("Launcher...", 120, 80);
+  cv.setFont(&fonts::Font2);
+  cv.setTextDatum(top_left);
+  flushTela();
+  M5Cardputer.Speaker.tone(1600, 100); delay(120);
+
+  const esp_partition_t *rodando = esp_ota_get_running_partition();
+  // o M5Launcher mora na particao de app subtype "test"
+  const esp_partition_t *alvo = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, NULL);
+  if (!alvo || alvo == rodando) {
+    // fallback: primeira particao de app que nao seja a que esta rodando (= o Launcher)
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
+    while (it) {
+      const esp_partition_t *p = esp_partition_get(it);
+      if (p != rodando) { alvo = p; break; }
+      it = esp_partition_next(it);
+    }
+    if (it) esp_partition_iterator_release(it);
+  }
+  if (alvo && alvo != rodando) esp_ota_set_boot_partition(alvo);
+  delay(300);
+  esp_restart();
+}
+
 void offDesenhar() {
   cv.fillSprite(TFT_BLACK);
   cv.setFont(&fonts::Font4);
   cv.setTextColor(TFT_RED);
   cv.setTextDatum(middle_center);
-  cv.drawString("Desligar?", 120, 44);
+  cv.drawString("Saida", 120, 22);
   cv.setFont(&fonts::Font2);
-  cv.setTextColor(TFT_WHITE);
-  cv.drawString("OK / ENTER = desligar", 120, 82);
-  cv.setTextColor(TFT_LIGHTGREY);
-  cv.drawString("`  = cancelar", 120, 102);
+  cv.setTextColor(offSel == 0 ? TFT_WHITE : TFT_DARKGREY);
+  cv.drawString(offSel == 0 ? "> Desligar <" : "Desligar", 120, 56);
+  cv.setTextColor(offSel == 1 ? TFT_CYAN : TFT_DARKGREY);
+  cv.drawString(offSel == 1 ? "> Voltar ao Launcher <" : "Voltar ao Launcher", 120, 80);
+  cv.setTextColor(TFT_DARKGREY);
+  cv.drawString(";/. move   ENTER ok   ` sai", 120, 110);
   cv.setTextDatum(top_left);
   flushTela();
 }
@@ -4427,7 +4466,7 @@ void desenharOctagono(int cx, int cy, int r, uint16_t cor) {
 // nomes curtos p/ caber embaixo de cada icone na grade
 static const char *deskNome[MENU_N] = {
   "Radar","Deauth","E.Twin","Track","Sentin","Chat","Scanner","DNS",
-  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Off"
+  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Sair"
 };
 
 #define DESK_COLS 5
@@ -4567,7 +4606,7 @@ void abrir(int item) {
   else if (item == 13) { espNowDesligar(); tela = VIGIA; vgEntrar(); }
   else if (item == 14) { espNowDesligar(); tela = BLINDA; blEntrar(); }
   else if (item == 15) { espNowDesligar(); tela = OTAUP; otEntrar(); }
-  else { espNowDesligar(); tela = SHUTD; offDesenhar(); }
+  else { espNowDesligar(); offSel = 0; tela = SHUTD; offDesenhar(); }
 }
 
 void voltarMenu() {
@@ -4631,7 +4670,7 @@ void tratarTeclado() {
     else if (tela == QRCODE) qrEnter();
     else if (tela == IA) iaPerguntar();
     else if (tela == VIGIA) vgToggle();
-    else if (tela == SHUTD) desligarAgora();
+    else if (tela == SHUTD) { if (offSel == 1) voltarAoLauncher(); else desligarAgora(); }
     return;
   }
 
@@ -4668,7 +4707,8 @@ void tratarTeclado() {
       continue;
     }
     if (tela == SHUTD) {
-      if (c == '`') voltarMenu();     // qualquer outra tecla ignorada
+      if (c == '`') voltarMenu();
+      else if (c == ';' || c == '.' || c == ',' || c == '/') offSel = !offSel;   // alterna opcao
       continue;
     }
     if (tela == PAINEL) {
