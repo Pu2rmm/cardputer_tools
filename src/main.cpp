@@ -44,6 +44,8 @@
 #include <cmath>
 #include "splash_img.h"
 #include "menu_bg.h"
+#include "blueteam_img.h"
+#include "driver/gpio.h"
 
 // ---------------------------------------------------------------------
 // Estado global
@@ -3262,47 +3264,43 @@ void desligarAgora() {
   M5Cardputer.Display.setBrightness(0);
   M5Cardputer.Display.sleep();
 #ifdef TELA_EXTERNA
-  telaExt.fillScreen(TFT_BLACK);
+  // mostra a tela BLUE TEAM na telona (em vez de deixar branca ao desligar)
+  telaExt.setSwapBytes(true);
+  telaExt.pushImage(0, 0, 320, 240, blueteamImg);
+  telaExt.setSwapBytes(false);
+  // segura RST (G3) e CS (G5) da tela externa em HIGH durante o sono: sem reset e
+  // sem lixo no barramento, o ST7789 mantem a imagem acesa enquanto o aparelho dorme
+  pinMode(3, OUTPUT); digitalWrite(3, HIGH);
+  pinMode(5, OUTPUT); digitalWrite(5, HIGH);
+  gpio_hold_en(GPIO_NUM_3);
+  gpio_hold_en(GPIO_NUM_5);
+  gpio_deep_sleep_hold_en();
 #endif
 
-  M5.Power.powerOff();                        // desligamento real, se o circuito permitir
-  // nao cortou a energia: cai no sono profundo (consumo quase zero), acorda apertando G0
+  // sono profundo (consumo baixo). Com os pinos da tela segurados, a imagem BLUE TEAM
+  // fica fixa na telona. Acorda apertando G0. Nao chamamos powerOff de proposito: ele
+  // cortaria a energia da tela externa e apagaria a imagem.
   esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
   esp_deep_sleep_start();
 }
 
-static int offSel = 0;   // 0 = Desligar, 1 = Voltar ao Launcher
+static int offSel = 0;   // 0 = Desligar, 1 = Reiniciar
 
 // reinicia bootando a particao do M5Launcher (app0/test) -> cai na tela de selecao,
 // sem precisar de cabo (resolve o ESC-no-boot que nao funciona no ADV)
-void voltarAoLauncher() {
+void reiniciarSistema() {
   cv.fillSprite(TFT_BLACK);
   cv.setFont(&fonts::Font4);
   cv.setTextColor(TFT_CYAN);
   cv.setTextDatum(middle_center);
-  cv.drawString("Voltando ao", 120, 44);
-  cv.drawString("Launcher...", 120, 80);
+  cv.drawString("Reiniciando...", 120, 60);
   cv.setFont(&fonts::Font2);
   cv.setTextDatum(top_left);
   flushTela();
-  M5Cardputer.Speaker.tone(1600, 100); delay(120);
-
-  const esp_partition_t *rodando = esp_ota_get_running_partition();
-  // o M5Launcher mora na particao de app subtype "test"
-  const esp_partition_t *alvo = esp_partition_find_first(
-      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, NULL);
-  if (!alvo || alvo == rodando) {
-    // fallback: primeira particao de app que nao seja a que esta rodando (= o Launcher)
-    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
-    while (it) {
-      const esp_partition_t *p = esp_partition_get(it);
-      if (p != rodando) { alvo = p; break; }
-      it = esp_partition_next(it);
-    }
-    if (it) esp_partition_iterator_release(it);
-  }
-  if (alvo && alvo != rodando) esp_ota_set_boot_partition(alvo);
-  delay(300);
+  M5Cardputer.Speaker.tone(1600, 100); delay(200);
+  // reinicio por software. No Launcher, pra cair no menu de boot, use o
+  // botao de power (desliga/liga) ou o reset: so o power-on devolve o controle
+  // ao Launcher; um restart por software volta pro sistema atual.
   esp_restart();
 }
 
@@ -3316,7 +3314,7 @@ void offDesenhar() {
   cv.setTextColor(offSel == 0 ? TFT_WHITE : TFT_DARKGREY);
   cv.drawString(offSel == 0 ? "> Desligar <" : "Desligar", 120, 56);
   cv.setTextColor(offSel == 1 ? TFT_CYAN : TFT_DARKGREY);
-  cv.drawString(offSel == 1 ? "> Voltar ao Launcher <" : "Voltar ao Launcher", 120, 80);
+  cv.drawString(offSel == 1 ? "> Reiniciar <" : "Reiniciar", 120, 80);
   cv.setTextColor(TFT_DARKGREY);
   cv.drawString(";/. move   ENTER ok   ` sai", 120, 110);
   cv.setTextDatum(top_left);
@@ -4670,7 +4668,7 @@ void tratarTeclado() {
     else if (tela == QRCODE) qrEnter();
     else if (tela == IA) iaPerguntar();
     else if (tela == VIGIA) vgToggle();
-    else if (tela == SHUTD) { if (offSel == 1) voltarAoLauncher(); else desligarAgora(); }
+    else if (tela == SHUTD) { if (offSel == 1) reiniciarSistema(); else desligarAgora(); }
     return;
   }
 
@@ -4896,6 +4894,11 @@ void setup() {
   cv.setFont(&fonts::Font2);
 
 #ifdef TELA_EXTERNA
+  // libera as travas de pino que o modo Desligar deixou no sono (tela BLUE TEAM),
+  // senao a tela externa nao reinicia direito ao acordar
+  gpio_hold_dis(GPIO_NUM_3);
+  gpio_hold_dis(GPIO_NUM_5);
+  gpio_deep_sleep_hold_dis();
   telaExt.init();
   telaExt.setRotation(1);          // 320x240 deitada
   telaExt.fillScreen(TFT_BLACK);
