@@ -51,7 +51,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, SHUTD };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, DAUDIO, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -124,8 +124,8 @@ void flushTela() {
 
 // menu
 static int deskSel = 0;               // icone selecionado no desktop (0..MENU_N-1)
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Desligar"};
-static const int MENU_N = 17;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Detector de Audio", "Desligar"};
+static const int MENU_N = 18;
 static int menuSelAtual() { return deskSel; }
 
 // ---------------------------------------------------------------------
@@ -1185,6 +1185,11 @@ void btLoop() {
 // --- Coordenacao entre os cards (alertas via ESP-NOW) ---
 // declarado aqui porque o Sentinela (abaixo) usa; definido na secao do Chat
 static const uint8_t COORD_MAGIC = 0x01;   // 1o byte marca pacote de coordenacao
+static const uint8_t AUDIO_MAGIC = 0x02;   // 1o byte marca pacote de evento de audio (nivel ouvido)
+static volatile bool     daRemoteNovo = false;   // chegou nivel de audio de outro card
+static volatile int      daRemoteRms = 0;
+static volatile char     daRemoteNome[12];
+static volatile uint32_t daRemoteQuando = 0;
 static volatile bool coApareceu = false;
 static volatile char coTexto[80];
 static volatile uint8_t coMac[6];
@@ -1658,6 +1663,15 @@ void chOnRecv(const uint8_t *mac, const uint8_t *data, int len) {
     coTexto[n] = 0;
     memcpy((void *)coMac, mac, 6);
     coApareceu = true;
+    return;
+  }
+  if (len > 2 && data[0] == AUDIO_MAGIC) {     // evento de audio: a intensidade (rms) que o outro card ouviu
+    daRemoteRms = ((int)data[1] << 8) | data[2];
+    int n = len - 3; if (n > 10) n = 10; if (n < 0) n = 0;
+    memcpy((void *)daRemoteNome, data + 3, n);
+    daRemoteNome[n] = 0;
+    daRemoteQuando = millis();
+    daRemoteNovo = true;
     return;
   }
   uint16_t h = chH, nx = (h + 1) % CHRING;
@@ -4176,6 +4190,259 @@ void otDesenhar() {
 }
 
 // =====================================================================
+//  DETECTOR DE AUDIO - usa o microfone embutido pra medir o nivel de som
+//  e avisar (bip + log) quando detecta um estouro forte (tiro/palma/impacto).
+//  NIVEL 2: os cards trocam por ESP-NOW a intensidade (rms) que cada um ouviu
+//  e apontam qual ouviu mais forte (o mais perto). So escuta; nao grava audio.
+// =====================================================================
+static int16_t daBuf[512];
+static bool    daLigado = false;
+static int     daNivel = 0;        // nivel atual 0..100 (p/ a barra/limiar)
+static int     daPico = 0;         // pico recente 0..100
+static int     daLimiar = 70;      // limiar de disparo (ajustavel com ; e .)
+static uint32_t daEventos = 0;
+static uint32_t daUltEvento = 0;
+static bool    daSom = true;
+static String  daUltHora = "";
+static int     daHist[120];        // historico do nivel p/ o grafico
+static int     daHistPos = 0;
+static uint32_t daPicoCd = 0;
+
+// nome deste card, p/ a comparacao entre os dois
+#ifdef TELA_EXTERNA
+static const char *DA_NOME = "ADV";
+#else
+static const char *DA_NOME = "v1.1";
+#endif
+
+// estado da comparacao (nivel 2) - guarda a intensidade CRUA (rms) p/ comparar fino
+static int      daMeuUltRms = 0;
+static uint32_t daMeuUltQuando = 0;
+static uint32_t daCompQuando = 0;
+static String   daCompWinner = "";
+static int      daCompMeuRms = 0, daCompOutroRms = 0;
+static String   daCompNomeOutro = "";
+
+// converte a intensidade crua (rms 0..32767) p/ um nivel 0..100.
+// Curva de raiz quadrada: da folga no topo, entao sons altos diferentes nao
+// grudam todos em 100 (era o que causava o empate 94x94).
+int daNivelDe(int rms) {
+  if (rms < 0) rms = 0;
+  if (rms > 32767) rms = 32767;
+  int n = (int)(sqrtf((float)rms / 32767.0f) * 100.0f);
+  if (n > 100) n = 100;
+  return n;
+}
+
+void daMicLigar() {
+  auto cfg = M5Cardputer.Mic.config();
+  cfg.sample_rate = 16000;
+  M5Cardputer.Mic.config(cfg);
+  M5Cardputer.Mic.begin();
+}
+
+// avisa os outros cards, por ESP-NOW, a intensidade CRUA (rms, 16 bits) que ouvi
+void daEnviarRms(int rms) {
+  if (!chIniciado) return;
+  if (rms < 0) rms = 0;
+  if (rms > 32767) rms = 32767;
+  uint8_t pkt[16];
+  pkt[0] = AUDIO_MAGIC;
+  pkt[1] = (uint8_t)(rms >> 8);
+  pkt[2] = (uint8_t)(rms & 0xFF);
+  int n = strlen(DA_NOME); if (n > 10) n = 10;
+  memcpy(pkt + 3, DA_NOME, n);
+  uint8_t bc[6]; memset(bc, 0xFF, 6);
+  esp_now_send(bc, pkt, 3 + n);
+}
+
+// compara a MINHA intensidade com a do outro card, se forem quase ao mesmo tempo
+void daCompararEventos() {
+  if (daMeuUltQuando == 0 || daRemoteQuando == 0) return;
+  long dt = (long)daMeuUltQuando - (long)daRemoteQuando;
+  if (dt < 0) dt = -dt;
+  if (dt > 1000) return;                 // diferenca grande: nao foi o mesmo estouro
+  daCompMeuRms = daMeuUltRms;
+  daCompOutroRms = daRemoteRms;
+  daCompNomeOutro = String((const char *)daRemoteNome);
+  daCompWinner = (daCompMeuRms >= daCompOutroRms) ? String(DA_NOME) : daCompNomeOutro;
+  daCompQuando = millis();
+}
+
+void daEntrar() {
+  // mic e speaker dividem o I2S: paramos o speaker p/ usar o mic.
+  // o ESP-NOW (WiFi) e separado do mic, entao fica ligado p/ os cards conversarem.
+  M5Cardputer.Speaker.end();
+  daMicLigar();
+  daLigado = true;
+  daNivel = daPico = 0;
+  daEventos = 0;
+  daUltEvento = 0;
+  daUltHora = "";
+  for (int i = 0; i < 120; i++) daHist[i] = 0;
+  daHistPos = 0;
+  daMeuUltQuando = 0;      // zera a comparacao e descarta evento remoto velho
+  daRemoteQuando = 0;
+  daRemoteNovo = false;
+  daCompQuando = 0;
+}
+
+void daSair() {
+  if (daLigado) { M5Cardputer.Mic.end(); daLigado = false; }
+  M5Cardputer.Speaker.begin();     // devolve o alto-falante pro resto do sistema
+}
+
+void daLoop() {
+  if (!daLigado) return;
+
+  // chegou a intensidade do outro card? tenta casar com o meu ultimo estouro
+  if (daRemoteNovo) {
+    daRemoteNovo = false;
+    daCompararEventos();
+  }
+
+  if (M5Cardputer.Mic.record(daBuf, 512, 16000)) {
+    uint64_t soma = 0;
+    for (int i = 0; i < 512; i++) { int32_t v = daBuf[i]; soma += (uint64_t)(v * v); }
+    float rms = sqrtf((float)soma / 512.0f);
+    int rmsI = (int)rms;
+    if (rmsI > 32767) rmsI = 32767;
+    daNivel = daNivelDe(rmsI);
+    if (daNivel > daPico) daPico = daNivel;
+    daHist[daHistPos] = daNivel;
+    daHistPos = (daHistPos + 1) % 120;
+
+    if (daNivel >= daLimiar && millis() - daUltEvento > 400) {
+      daUltEvento = millis();
+      daEventos++;
+      daUltHora = logCarimbo();
+      logAdd("AUDIO", "estouro nivel " + String(daNivel));
+      daMeuUltRms = rmsI;          // guarda a intensidade CRUA p/ comparar
+      daMeuUltQuando = millis();
+      daEnviarRms(rmsI);           // conta pros outros cards quao forte eu ouvi
+      daCompararEventos();         // talvez o outro ja tenha mandado o dele
+      descanso = false;            // acorda a tela p/ mostrar o alerta
+      ultimoInput = millis();
+      if (daSom) {                 // bip: alterna mic -> speaker -> mic
+        M5Cardputer.Mic.end();
+        M5Cardputer.Speaker.begin();
+        M5Cardputer.Speaker.tone(2800, 120);
+        delay(130);
+        M5Cardputer.Speaker.end();
+        daMicLigar();
+      }
+    }
+  }
+  if (millis() - daPicoCd > 60) {
+    daPicoCd = millis();
+    if (daPico > daNivel) daPico--;
+  }
+}
+
+void daTeclado(char c) {
+  if (c == ';') { if (daLimiar < 100) daLimiar += 2; }       // sobe o limiar
+  else if (c == '.') { if (daLimiar > 10) daLimiar -= 2; }   // desce o limiar
+  else if (c == 's' || c == 'S') daSom = !daSom;             // liga/desliga o bip
+  else if (c == 'r' || c == 'R') { daEventos = 0; daPico = 0; daUltHora = ""; daCompQuando = 0; }
+}
+
+void daDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(TFT_CYAN);
+  cv.setTextDatum(top_left);
+  cv.drawString("Detector de Audio", 4, 0);
+  cv.setTextFont(0);                               // indicador de 2 cards (ESP-NOW)
+  cv.setTextColor(chIniciado ? TFT_CYAN : TFT_DARKGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString("2CARDS", 170, 3);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(daSom ? TFT_GREEN : TFT_DARKGREY);
+  cv.drawString("s", 196, 0);
+  cv.setTextDatum(top_left);
+  desenharBateria();
+  mostrarRot();
+
+  bool comp = (daCompQuando > 0) && (millis() - daCompQuando < 6000);
+  bool alerta = (millis() - daUltEvento < 3000) && daEventos > 0;
+  int y = 18;
+  if (comp) {
+    bool p = (millis() / 250) % 2;
+    cv.fillRect(0, y, 240, 20, p ? 0x001F : 0x0208);     // azul piscando
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    cv.drawString("Mais perto: " + daCompWinner, 6, y + 10);
+  } else if (alerta) {
+    bool p = (millis() / 250) % 2;
+    cv.fillRect(0, y, 240, 20, p ? 0x8000 : 0x4000);
+    cv.setTextColor(TFT_WHITE);
+    cv.setTextDatum(middle_left);
+    cv.drawString("! ESTOURO DETECTADO", 6, y + 10);
+  } else {
+    cv.fillRect(0, y, 240, 20, 0x0200);
+    cv.setTextColor(TFT_GREEN);
+    cv.setTextDatum(middle_left);
+    cv.drawString("Escutando o ambiente...", 6, y + 10);
+  }
+  cv.setTextDatum(top_left);
+
+  // barra de nivel (VU) com pico e linha do limiar
+  int bx = 6, by = 44, bw = 228, bh = 16;
+  cv.drawRect(bx, by, bw, bh, TFT_DARKGREY);
+  int fill = daNivel * (bw - 2) / 100;
+  uint16_t cor = daNivel >= daLimiar ? TFT_RED : (daNivel > 60 ? TFT_ORANGE : TFT_GREEN);
+  cv.fillRect(bx + 1, by + 1, fill, bh - 2, cor);
+  int px = bx + 1 + daPico * (bw - 2) / 100;
+  cv.drawFastVLine(px, by + 1, bh - 2, TFT_WHITE);
+  int lx = bx + 1 + daLimiar * (bw - 2) / 100;
+  cv.drawFastVLine(lx, by - 2, bh + 4, TFT_YELLOW);
+  cv.setTextFont(0);
+  cv.setTextColor(TFT_YELLOW);
+  cv.setTextDatum(top_center);
+  cv.drawString("limiar", lx, by + bh + 2);
+  cv.setFont(&fonts::Font2);
+  cv.setTextDatum(top_left);
+
+  // mini grafico do historico (rola da direita p/ a esquerda)
+  int gx = 6, gy = 74, gw = 228, gh = 30;
+  cv.drawRect(gx, gy, gw, gh, 0x18E3);
+  for (int i = 0; i < 120 && i < gw - 2; i++) {
+    int idx = (daHistPos - 1 - i + 240) % 120;
+    int v = daHist[idx];
+    int hh = v * (gh - 2) / 100;
+    int xx = gx + gw - 2 - i;
+    uint16_t cc = v >= daLimiar ? TFT_RED : (v > 60 ? TFT_ORANGE : 0x05A0);
+    if (hh > 0) cv.drawFastVLine(xx, gy + gh - 1 - hh, hh, cc);
+  }
+
+  // rodape: se ha comparacao recente, mostra os dois niveis; senao, os eventos
+  cv.setTextFont(0);
+  cv.setTextDatum(top_left);
+  if (comp) {
+    char b[48];
+    snprintf(b, sizeof(b), "%s %d   |   %s %d", DA_NOME, daNivelDe(daCompMeuRms),
+             daCompNomeOutro.c_str(), daNivelDe(daCompOutroRms));
+    cv.setTextColor(TFT_WHITE);
+    cv.drawString(b, 6, 108);
+  } else {
+    char b[40];
+    snprintf(b, sizeof(b), "Eventos: %lu", (unsigned long)daEventos);
+    cv.setTextColor(TFT_WHITE);
+    cv.drawString(b, 6, 108);
+    if (daUltHora.length()) {
+      cv.setTextColor(TFT_LIGHTGREY);
+      cv.drawString("ultimo: " + daUltHora, 100, 108);
+    }
+  }
+  cv.setTextColor(TFT_DARKGREY);
+  cv.drawString(";/. limiar   s som   r zera   ` sai", 6, 122);
+  cv.setFont(&fonts::Font2);
+  cv.setTextDatum(top_left);
+  flushTela();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -4430,6 +4697,22 @@ void iconeQr(int cx, int cy, float esc, bool on) {
   cv.fillRect(cx + u, cy - u, u / 2, u / 2, cor);
 }
 
+// icone do Detector de Audio: barras de equalizador
+void iconeAudio(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0x07FF : COR_ICONE_FRACO;   // ciano
+  int bw = max(2, (int)(4 * esc));
+  int gap = max(1, (int)(3 * esc));
+  const int hs[5] = {12, 24, 16, 28, 14};
+  int totalW = 5 * bw + 4 * gap;
+  int x = cx - totalW / 2;
+  for (int i = 0; i < 5; i++) {
+    int hh = (int)(hs[i] * esc);
+    if (hh < 2) hh = 2;
+    cv.fillRect(x, cy - hh / 2, bw, hh, cor);
+    x += bw + gap;
+  }
+}
+
 // cor neon da moldura de cada ferramenta (indice = item do menu)
 static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Radar        - verde
@@ -4448,6 +4731,7 @@ static const uint16_t corNeon[MENU_N] = {
   0xFD20,  // Vigia        - laranja
   0x05BF,  // Blindagem    - ciano
   0xFFFF,  // OTA          - branco
+  0x07FF,  // Audio        - ciano
   0xF800,  // Desligar     - vermelho
 };
 
@@ -4464,7 +4748,7 @@ void desenharOctagono(int cx, int cy, int r, uint16_t cor) {
 // nomes curtos p/ caber embaixo de cada icone na grade
 static const char *deskNome[MENU_N] = {
   "Radar","Deauth","E.Twin","Track","Sentin","Chat","Scanner","DNS",
-  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Sair"
+  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Audio","Sair"
 };
 
 #define DESK_COLS 5
@@ -4490,6 +4774,7 @@ void deskIcone(int i, int cx, int cy, float esc, bool on) {
     case 13: iconeVigia(cx, cy, esc, on); break;
     case 14: iconeBlinda(cx, cy, esc, on); break;
     case 15: iconeOta(cx, cy, esc, on); break;
+    case 16: iconeAudio(cx, cy, esc, on); break;
     default: iconeOff(cx, cy, esc, on); break;
   }
 }
@@ -4604,6 +4889,7 @@ void abrir(int item) {
   else if (item == 13) { espNowDesligar(); tela = VIGIA; vgEntrar(); }
   else if (item == 14) { espNowDesligar(); tela = BLINDA; blEntrar(); }
   else if (item == 15) { espNowDesligar(); tela = OTAUP; otEntrar(); }
+  else if (item == 16) { espNowLigar(); tela = DAUDIO; daEntrar(); }
   else { espNowDesligar(); offSel = 0; tela = SHUTD; offDesenhar(); }
 }
 
@@ -4621,6 +4907,7 @@ void voltarMenu() {
   else if (tela == VIGIA) vgSair();
   else if (tela == BLINDA) blSair();
   else if (tela == OTAUP) otSair();
+  else if (tela == DAUDIO) daSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
 }
@@ -4721,6 +5008,11 @@ void tratarTeclado() {
     if (tela == BLINDA) {
       if (c == '`') voltarMenu();
       else blTeclado(c);
+      continue;
+    }
+    if (tela == DAUDIO) {
+      if (c == '`') voltarMenu();
+      else daTeclado(c);
       continue;
     }
     // na tela de senha do Sentinela, as teclas sao digitacao
@@ -4951,6 +5243,7 @@ void loop() {
   else if (tela == VIGIA) vgLoop();
   else if (tela == BLINDA) blLoop();
   else if (tela == OTAUP) otLoop();
+  else if (tela == DAUDIO) daLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
   if (chIniciado) {
@@ -4986,6 +5279,7 @@ void loop() {
     else if (tela == PAINEL) pnDesenhar();
     else if (tela == VIGIA) vgDesenhar();
     else if (tela == BLINDA) blDesenhar();
+    else if (tela == DAUDIO) daDesenhar();
     else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
