@@ -51,7 +51,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, DAUDIO, SHUTD };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, DAUDIO, MODEM, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -124,8 +124,8 @@ void flushTela() {
 
 // menu
 static int deskSel = 0;               // icone selecionado no desktop (0..MENU_N-1)
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Detector de Audio", "Desligar"};
-static const int MENU_N = 18;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Detector de Audio", "Modem Audio", "Desligar"};
+static const int MENU_N = 19;
 static int menuSelAtual() { return deskSel; }
 
 // ---------------------------------------------------------------------
@@ -4443,6 +4443,233 @@ void daDesenhar() {
 }
 
 // =====================================================================
+//  MODEM DE AUDIO - transmite/recebe DADOS por SOM (FSK caseiro)
+//  TX: cada nibble (4 bits) vira um tom; o alto-falante toca a sequencia.
+//  RX: o microfone escuta e, com Goertzel (detector de frequencia), remonta
+//  os nibbles -> bytes -> texto. Half-duplex (ou manda, ou escuta).
+//  EXPERIMENTAL: depende de volume/distancia/ruido -> precisa calibrar o limiar.
+// =====================================================================
+static const int   MO_SR = 16000;
+static const int   MO_N  = 512;            // amostras por janela (~32ms)
+static const int   MO_SYMB_MS = 140;       // duracao de cada tom no TX
+static const int   MO_GAP_MS  = 80;        // silencio entre tons
+// 16 tons (nibble 0..F) numa banda ESTREITA (< 1 oitava) p/ os HARMONICOS do
+// alto-falante cairem FORA da banda e nao confundirem a deteccao dos tons.
+static const float MO_FREQ[16] = {
+  2100,2200,2300,2400,2500,2600,2700,2800,
+  2900,3000,3100,3200,3300,3400,3500,3600};
+static const float MO_FSTART = 1900.0f;    // tom de inicio da mensagem
+static const float MO_FEND   = 4000.0f;    // tom de fim da mensagem
+static float       MO_LIMIAR = 1.0e9f;     // limiar (ajustavel ao vivo com [ e ])
+static float       MO_RAZAO  = 5.0f;       // quanto o tom tem que se destacar das outras freqs
+
+static int16_t moBuf[MO_N];
+static bool     moLigado = false;
+static String   moInput = "";              // mensagem a enviar (TX)
+static String   moRxTexto = "";            // ultima mensagem recebida
+static String   moStatus = "Ouvindo...";
+static uint32_t moRxQuando = 0;
+static bool     moRecebendo = false;
+static bool     moTomAntes = false;        // tinha tom na janela anterior (borda)
+static String   moNibbles = "";            // nibbles (valores 0..15) recebidos ate o END
+static int      moUltNibble = -1;          // ultimo nibble ouvido (p/ a tela)
+static float    moUltEnergia = 0;
+static float    moUltRazao = 0;
+
+void moDesenhar();   // fwd (moEnviar usa pra mostrar "Enviando...")
+
+// Goertzel: energia do sinal numa frequencia especifica (mais barato que FFT)
+float moGoertzel(const int16_t *buf, int n, float freq) {
+  float w = 2.0f * 3.14159265f * freq / MO_SR;
+  float coeff = 2.0f * cosf(w);
+  float s1 = 0, s2 = 0, s0;
+  for (int i = 0; i < n; i++) {
+    s0 = (float)buf[i] + coeff * s1 - s2;
+    s2 = s1; s1 = s0;
+  }
+  return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+}
+
+void moMicLigar() {
+  auto cfg = M5Cardputer.Mic.config();
+  cfg.sample_rate = MO_SR;
+  M5Cardputer.Mic.config(cfg);
+  M5Cardputer.Mic.begin();
+}
+
+void moTocar(float f, int ms) {   // toca um tom (TX)
+  M5Cardputer.Speaker.tone(f, ms);
+  delay(ms + 6);
+}
+
+// envia a mensagem como tons FSK pelo alto-falante
+void moEnviar(String msg) {
+  if (!msg.length()) return;
+  moStatus = "Enviando...";
+  moDesenhar();                   // mostra o status antes de travar tocando
+  if (moLigado) { M5Cardputer.Mic.end(); moLigado = false; }
+  M5Cardputer.Speaker.begin();
+  M5Cardputer.Speaker.setVolume(255);
+  moTocar(MO_FSTART, 170); delay(MO_GAP_MS);
+  for (int i = 0; i < (int)msg.length(); i++) {
+    uint8_t b = (uint8_t)msg[i];
+    moTocar(MO_FREQ[(b >> 4) & 0x0F], MO_SYMB_MS); delay(MO_GAP_MS);
+    moTocar(MO_FREQ[b & 0x0F], MO_SYMB_MS);        delay(MO_GAP_MS);
+  }
+  moTocar(MO_FEND, 170);
+  M5Cardputer.Speaker.end();
+  moMicLigar(); moLigado = true;  // volta pro RX
+  moRecebendo = false; moTomAntes = false; moNibbles = "";
+  moStatus = "Ouvindo...";
+}
+
+void moEnviarAtual() { if (moInput.length()) { moEnviar(moInput); moInput = ""; } }
+void moChar(char c)  { if (c >= 32 && c < 127 && moInput.length() < 40) moInput += c; }
+void moDel()         { if (moInput.length()) moInput.remove(moInput.length() - 1); }
+
+void moEntrar() {
+  M5Cardputer.Speaker.end();      // libera o I2S p/ o mic
+  moMicLigar(); moLigado = true;
+  moInput = ""; moRxTexto = ""; moStatus = "Ouvindo...";
+  moRecebendo = false; moTomAntes = false; moNibbles = ""; moUltNibble = -1;
+}
+
+void moSair() {
+  if (moLigado) { M5Cardputer.Mic.end(); moLigado = false; }
+  M5Cardputer.Speaker.begin();    // devolve o alto-falante
+  M5Cardputer.Speaker.setVolume(140);
+}
+
+// remonta os nibbles recebidos em texto
+void moFinalizar() {
+  String txt = "";
+  for (int i = 0; i + 1 < (int)moNibbles.length(); i += 2) {
+    uint8_t b = (((uint8_t)moNibbles[i] & 0x0F) << 4) | ((uint8_t)moNibbles[i + 1] & 0x0F);
+    if (b >= 32 && b < 127) txt += (char)b;
+  }
+  if (txt.length()) {
+    moRxTexto = txt;
+    moRxQuando = millis();
+    logAdd("MODEM", "rx: " + txt);
+    M5Cardputer.Mic.end();
+    M5Cardputer.Speaker.begin();
+    M5Cardputer.Speaker.setVolume(255);
+    M5Cardputer.Speaker.tone(2600, 80); delay(90);
+    M5Cardputer.Speaker.end();
+    moMicLigar();
+  }
+  moNibbles = ""; moRecebendo = false; moTomAntes = false;
+}
+
+// mede UMA janela do mic: retorna tipo (-1 silencio, 0 dado, 1 start, 2 end)
+int moClassificar(int &nib, float &energia) {
+  nib = -1; energia = 0;
+  if (!M5Cardputer.Mic.record(moBuf, MO_N, MO_SR)) return -1;
+  float pStart = moGoertzel(moBuf, MO_N, MO_FSTART);
+  float pEnd   = moGoertzel(moBuf, MO_N, MO_FEND);
+  float pMax = 0; int nibMax = -1;
+  for (int i = 0; i < 16; i++) {
+    float pp = moGoertzel(moBuf, MO_N, MO_FREQ[i]);
+    if (pp > pMax) { pMax = pp; nibMax = i; }
+  }
+  float pico = pMax; int tipo = 0;
+  if (pStart > pico) { pico = pStart; tipo = 1; }
+  if (pEnd   > pico) { pico = pEnd;   tipo = 2; }
+  energia = pico;
+  if (pico <= MO_LIMIAR) return -1;      // abaixo da barra = silencio
+  nib = (tipo == 0) ? nibMax : -1;
+  return tipo;
+}
+
+// recebe a mensagem inteira num laco apertado (apos o START), com VOTO por simbolo
+void moReceber() {
+  moRecebendo = true;
+  moStatus = "Recebendo...";
+  moDesenhar();
+  moNibbles = "";
+  int votos[16]; for (int i = 0; i < 16; i++) votos[i] = 0;
+  bool emTom = false;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 5000) {            // timeout de 5s
+    int nib; float en;
+    int tipo = moClassificar(nib, en);
+    moUltEnergia = en; moUltNibble = (tipo == 0) ? nib : -1;
+    if (tipo == 0) {                        // tom de dado: acumula voto
+      votos[nib]++; emTom = true;
+    } else {                                // silencio/start/end: fecha o simbolo
+      if (emTom) {
+        int best = 0;
+        for (int i = 1; i < 16; i++) if (votos[i] > votos[best]) best = i;
+        moNibbles += (char)best;
+        for (int i = 0; i < 16; i++) votos[i] = 0;
+        emTom = false;
+      }
+      if (tipo == 2) break;                 // END encerra a recepcao
+    }
+  }
+  moFinalizar();
+  moRecebendo = false;
+  moStatus = "Ouvindo...";
+}
+
+void moLoop() {
+  if (!moLigado) return;
+  int nib; float en;
+  int tipo = moClassificar(nib, en);        // uma janela p/ monitorar/calibrar
+  moUltEnergia = en; moUltNibble = (tipo == 0) ? nib : -1;
+  if (tipo == 1) moReceber();               // ouviu o START -> recebe a mensagem inteira
+}
+
+void moDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0xFFE0);
+  cv.setTextDatum(top_left);
+  cv.drawString("Modem Audio", 4, 0);
+  cv.setTextColor(moRecebendo ? TFT_GREEN : TFT_LIGHTGREY);
+  cv.setTextDatum(top_right);
+  cv.drawString(moStatus, 196, 0);
+  cv.setTextDatum(top_left);
+  desenharBateria();
+  mostrarRot();
+
+  cv.setTextColor(TFT_DARKGREY);
+  cv.drawString("Recebido:", 4, 22);
+  cv.setTextColor(TFT_GREENYELLOW);
+  cv.drawString(cortar(moRxTexto.length() ? moRxTexto : "(nada ainda)", 234), 4, 38);
+
+  // calibracao: tom/nibble ouvido agora + barra de energia com marca do limiar
+  cv.setTextFont(0);
+  cv.setTextColor(TFT_CYAN);
+  char d[40];
+  if (moUltNibble >= 0) snprintf(d, sizeof(d), "ouvindo: nibble %X", moUltNibble);
+  else snprintf(d, sizeof(d), "ouvindo: --");
+  cv.drawString(d, 4, 60);
+  int ew = (moUltEnergia > 1) ? (int)(log10f(moUltEnergia) * 18.0f) : 0;
+  if (ew < 0) ew = 0; if (ew > 228) ew = 228;
+  cv.drawRect(4, 72, 230, 8, TFT_DARKGREY);
+  cv.fillRect(5, 73, ew, 6, moUltEnergia > MO_LIMIAR ? TFT_GREEN : TFT_ORANGE);
+  int tx = (int)(log10f(MO_LIMIAR) * 18.0f);          // marca do limiar
+  if (tx > 0 && tx < 228) cv.drawFastVLine(5 + tx, 70, 12, TFT_RED);
+  cv.setFont(&fonts::Font2);
+
+  // caixa de digitacao (TX)
+  cv.drawRect(2, 102, 236, 20, 0x8640);
+  cv.setTextColor(TFT_WHITE);
+  cv.setTextDatum(middle_left);
+  String vis = moInput;
+  if ((millis() / 500) % 2) vis += "_";
+  cv.drawString(cortar(vis, 228), 6, 112);
+  cv.setTextDatum(top_left);
+  cv.setTextFont(0);
+  cv.setTextColor(TFT_DARKGREY);
+  cv.drawString("ENTER envia  [ ] limiar  DEL  ` sai", 4, 90);
+  cv.setFont(&fonts::Font2);
+  flushTela();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -4713,6 +4940,22 @@ void iconeAudio(int cx, int cy, float esc, bool on) {
   }
 }
 
+// icone do Modem de Audio: uma onda senoidal (sinal/som)
+void iconeModem(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0xFFE0 : COR_ICONE_FRACO;   // amarelo
+  int amp = (int)(8 * esc);
+  int span = (int)(24 * esc);
+  if (span < 6) span = 6;
+  int prevx = cx - span / 2, prevy = cy;
+  for (int i = 1; i <= span; i++) {
+    float a = (float)i / span * 6.2831853f * 2.0f;  // 2 ciclos
+    int x = cx - span / 2 + i;
+    int yv = cy - (int)(sinf(a) * amp);
+    cv.drawLine(prevx, prevy, x, yv, cor);
+    prevx = x; prevy = yv;
+  }
+}
+
 // cor neon da moldura de cada ferramenta (indice = item do menu)
 static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Radar        - verde
@@ -4732,6 +4975,7 @@ static const uint16_t corNeon[MENU_N] = {
   0x05BF,  // Blindagem    - ciano
   0xFFFF,  // OTA          - branco
   0x07FF,  // Audio        - ciano
+  0xFFE0,  // Modem        - amarelo
   0xF800,  // Desligar     - vermelho
 };
 
@@ -4748,7 +4992,7 @@ void desenharOctagono(int cx, int cy, int r, uint16_t cor) {
 // nomes curtos p/ caber embaixo de cada icone na grade
 static const char *deskNome[MENU_N] = {
   "Radar","Deauth","E.Twin","Track","Sentin","Chat","Scanner","DNS",
-  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Audio","Sair"
+  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Audio","Modem","Sair"
 };
 
 #define DESK_COLS 5
@@ -4775,6 +5019,7 @@ void deskIcone(int i, int cx, int cy, float esc, bool on) {
     case 14: iconeBlinda(cx, cy, esc, on); break;
     case 15: iconeOta(cx, cy, esc, on); break;
     case 16: iconeAudio(cx, cy, esc, on); break;
+    case 17: iconeModem(cx, cy, esc, on); break;
     default: iconeOff(cx, cy, esc, on); break;
   }
 }
@@ -4890,6 +5135,7 @@ void abrir(int item) {
   else if (item == 14) { espNowDesligar(); tela = BLINDA; blEntrar(); }
   else if (item == 15) { espNowDesligar(); tela = OTAUP; otEntrar(); }
   else if (item == 16) { espNowLigar(); tela = DAUDIO; daEntrar(); }
+  else if (item == 17) { espNowDesligar(); tela = MODEM; moEntrar(); }
   else { espNowDesligar(); offSel = 0; tela = SHUTD; offDesenhar(); }
 }
 
@@ -4908,6 +5154,7 @@ void voltarMenu() {
   else if (tela == BLINDA) blSair();
   else if (tela == OTAUP) otSair();
   else if (tela == DAUDIO) daSair();
+  else if (tela == MODEM) moSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
 }
@@ -4931,6 +5178,7 @@ void tratarTeclado() {
   // DEL apaga texto no Sentinela (senha) e no Chat
   if (st.del && tela == SENT && snEstado == SN_SENHA) { snDel(); return; }
   if (st.del && tela == CHAT) { chDel(); return; }
+  if (st.del && tela == MODEM) { moDel(); return; }
   if (st.del && tela == DNSR) { dnDel(); return; }
   if (st.del && tela == TERM) { termDel(); return; }
   if (st.tab && tela == TERM) { termTab(); return; }
@@ -4955,6 +5203,7 @@ void tratarTeclado() {
     else if (tela == QRCODE) qrEnter();
     else if (tela == IA) iaPerguntar();
     else if (tela == VIGIA) vgToggle();
+    else if (tela == MODEM) moEnviarAtual();
     else if (tela == SHUTD) { if (offSel == 1) reiniciarSistema(); else desligarAgora(); }
     return;
   }
@@ -4964,6 +5213,13 @@ void tratarTeclado() {
     if (tela == CHAT) {
       if (c == '`') voltarMenu();
       else chChar(c);
+      continue;
+    }
+    if (tela == MODEM) {
+      if (c == '`') voltarMenu();
+      else if (c == '[') { MO_LIMIAR *= 0.75f; if (MO_LIMIAR < 1.0e6f) MO_LIMIAR = 1.0e6f; }  // desce a barra (+ sensivel)
+      else if (c == ']') { MO_LIMIAR *= 1.33f; }                                               // sobe a barra (- sensivel)
+      else moChar(c);
       continue;
     }
     if (tela == DNSR) {
@@ -5244,6 +5500,7 @@ void loop() {
   else if (tela == BLINDA) blLoop();
   else if (tela == OTAUP) otLoop();
   else if (tela == DAUDIO) daLoop();
+  else if (tela == MODEM) moLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
   if (chIniciado) {
@@ -5280,6 +5537,7 @@ void loop() {
     else if (tela == VIGIA) vgDesenhar();
     else if (tela == BLINDA) blDesenhar();
     else if (tela == DAUDIO) daDesenhar();
+    else if (tela == MODEM) moDesenhar();
     else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
