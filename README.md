@@ -30,7 +30,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 ## ✨ Destaques
 
 - **Foco defensivo / blue-team** — detecta ataques e mapeia a própria rede, sem nunca atacar.
-- **18 ferramentas** num menu/desktop com **molduras octógono neon** e fundo HUD.
+- **19 ferramentas** num menu/desktop com **molduras octógono neon** e fundo HUD.
 - **Assistente de IA na nuvem** (Groq) com persona de segurança de redes defensiva.
 - **Histórico de eventos (Logs)** salvo na memória do aparelho (NVM), com data e hora.
 - **Desligamento por software** — desliga/reinicia pelo menu; no ADV a tela externa mostra uma arte **BLUE TEAM** enquanto o aparelho dorme (em vez de ficar branca).
@@ -39,6 +39,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 - **Sentinelas coordenados** — dois cards na mesma rede se avisam por ESP-NOW quando um detecta algo (faixa roxa no card parceiro).
 - **Painel Web (PWA)** — controle pelo navegador do celular, com atalho na tela inicial e nome `.local`.
 - **Detector de Áudio** — mede o som pelo microfone embutido (VU + gráfico) e avisa em estouros; com **dois cards**, eles comparam por ESP-NOW qual ouviu mais forte e apontam **de que lado veio o som**.
+- **Localizador de Sinal** — varre os dispositivos WiFi em volta e, ao escolher um alvo, vira um "medidor de temperatura" pela força do sinal (RSSI) com **bip estilo contador Geiger** que acelera ao se aproximar — ajuda a **achar fisicamente** câmeras, bugs ou roteadores escondidos.
 - **Verificador de Blindagem e Vigia de Alvos** — mede a resistência das redes a deauth e observa alvos escolhidos.
 - **Descanso de tela** com relógio de ponteiros + abertura animada.
 - Roda no **Cardputer v1.1** e no **Cardputer ADV** (com a tela externa 320×240 do kit).
@@ -63,6 +64,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 | 🎯 | **Vigia de Alvos** | Lista de observação: marque redes/BSSIDs e seja avisado quando um "alvo" aparecer no ar. |
 | 🔒 | **Verificador de Blindagem** | Classifica as redes ao redor pela resistência a deauth (WPA3 = blindada, WPA2 = vulnerável, aberta = fraca) e aponta a sua. |
 | 🎙️ | **Detector de Áudio** | Mede o nível do som pelo microfone embutido (barra VU, pico e gráfico), bipa e registra os estouros no Log. Com **dois cards**, eles trocam por ESP-NOW a intensidade ouvida e apontam qual está **mais perto** da origem do som. |
+| 📶 | **Localizador de Sinal** | Varre os dispositivos WiFi e os ordena por força de sinal (com fabricante pelo OUI). Ao escolher um alvo, trava no canal dele em modo promíscuo e mostra um medidor de "temperatura" (FRIO → MUITO QUENTE) com **bip estilo Geiger** que acelera ao se aproximar — para **achar fisicamente** câmeras/bugs/roteadores escondidos. |
 | ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
 | 🔌 | **Desligar** | Desliga o aparelho por software (desligamento real ou sono profundo). |
 
@@ -146,6 +148,10 @@ A ferramenta de IA usa a **API do Groq** (tem camada grátis). A chave fica num 
 | ![Sentinela da Rede](docs/sentinela.jpg) | ![Coordenação entre cards](docs/coordenacao.jpg) |
 | **Detector de Áudio (2 cards)** | **Tela de desligar — BLUE TEAM** |
 | ![Detector de Áudio](docs/audio.jpg) | ![Tela BLUE TEAM](docs/blueteam.jpg) |
+
+| **Localizador de Sinal — caça-câmeras/bugs** | |
+| :---: | :---: |
+| ![Localizador de Sinal](docs/localizador.jpg) | |
 
 ## 📝 Licença
 

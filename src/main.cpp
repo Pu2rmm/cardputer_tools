@@ -51,7 +51,7 @@
 // Estado global
 // ---------------------------------------------------------------------
 
-enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, DAUDIO, MODEM, SHUTD };
+enum Tela { MENU, RADAR, DEAUTH, ETWIN, BTRACK, SENT, CHAT, NETSCAN, DNSR, TERM, QRCODE, IA, LOGS, PAINEL, VIGIA, BLINDA, OTAUP, DAUDIO, MODEM, LOCAL, SHUTD };
 static Tela tela = MENU;
 
 static M5Canvas cv(&M5Cardputer.Display);
@@ -124,8 +124,8 @@ void flushTela() {
 
 // menu
 static int deskSel = 0;               // icone selecionado no desktop (0..MENU_N-1)
-static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Detector de Audio", "Modem Audio", "Desligar"};
-static const int MENU_N = 19;
+static const char *menuItens[] = {"Radar WiFi", "Detector de Deauth", "Detector Evil Twin", "Anti-Tracker BLE", "Sentinela da Rede", "Chat ESP-NOW", "Scanner de Rede", "DNS Resolver", "Terminal", "QR Code", "Assistente IA", "Logs", "Painel Web", "Vigia de Alvos", "Blindagem", "Atualizar (OTA)", "Detector de Audio", "Modem Audio", "Localizador", "Desligar"};
+static const int MENU_N = 20;
 static int menuSelAtual() { return deskSel; }
 
 // ---------------------------------------------------------------------
@@ -4670,6 +4670,255 @@ void moDesenhar() {
 }
 
 // =====================================================================
+//  LOCALIZADOR DE SINAL  (caca-cameras / bugs via forca de sinal)
+// =====================================================================
+// Varre os dispositivos WiFi em volta e, ao escolher um alvo, vira um
+// "medidor de temperatura": quanto mais perto da fonte (camera, bug,
+// roteador), mais forte o RSSI e mais rapido o bip (estilo contador
+// Geiger). Tudo passivo - so escuta os quadros, nunca transmite ataque.
+enum LzModo { LZ_LISTA, LZ_CACA };
+struct LzAlvo { String ssid; uint8_t bssid[6]; int rssi; uint8_t canal; };
+static std::vector<LzAlvo> lzLista;
+static int        lzSel = 0, lzTopo = 0;
+static bool       lzEscaneando = false;
+static uint32_t   lzUltScan = 0;
+static LzModo     lzModo = LZ_LISTA;
+static uint8_t    lzAlvoMac[6];
+static String     lzAlvoNome = "";
+static uint8_t    lzAlvoCanal = 1;
+static volatile int      lzRssiRaw = -100;   // atualizado pelo sniffer
+static volatile uint32_t lzVisto   = 0;      // hora em que vimos o alvo
+static float      lzRssiSuav = -100;         // suavizado p/ a barra nao tremer
+static uint32_t   lzBeep = 0;
+
+// callback do modo promiscuo: ve TODOS os quadros do ar. Se o transmissor
+// (endereco addr2, no offset 10 do quadro) for o nosso alvo, anota o RSSI
+// e a hora. Os beacons do AP saem ~10x por segundo, entao o sinal atualiza
+// rapidinho enquanto voce anda.
+static void lzSniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
+  auto *pkt = (wifi_promiscuous_pkt_t *)buf;
+  const uint8_t *pl = pkt->payload;
+  if (memcmp(pl + 10, (const void *)lzAlvoMac, 6) == 0) {
+    lzRssiRaw = pkt->rx_ctrl.rssi;
+    lzVisto   = millis();
+  }
+}
+
+void lzIniciarScan() {
+  if (lzEscaneando) return;
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true, true);   // assincrono, incluindo redes ocultas
+  lzEscaneando = true;
+}
+
+// pega o resultado do scan (quando pronto) e ordena por sinal: o mais
+// forte (mais perto) fica no topo da lista.
+void lzColetar() {
+  if (!lzEscaneando) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  lzEscaneando = false;
+  lzUltScan = millis();
+  if (n < 0) return;
+  lzLista.clear();
+  for (int i = 0; i < n; i++) {
+    LzAlvo a;
+    a.ssid  = WiFi.SSID(i);
+    a.rssi  = WiFi.RSSI(i);
+    a.canal = WiFi.channel(i);
+    memcpy(a.bssid, WiFi.BSSID(i), 6);
+    lzLista.push_back(a);
+  }
+  WiFi.scanDelete();
+  std::sort(lzLista.begin(), lzLista.end(),
+            [](const LzAlvo &a, const LzAlvo &b) { return a.rssi > b.rssi; });
+  if (lzSel >= (int)lzLista.size()) lzSel = max(0, (int)lzLista.size() - 1);
+}
+
+void lzEntrar() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  M5Cardputer.Speaker.begin();     // garante o alto-falante pro bip Geiger
+  lzLista.clear();
+  lzSel = lzTopo = 0;
+  lzModo = LZ_LISTA;
+  lzIniciarScan();
+}
+
+// entra no modo caca: trava o radio no canal do alvo e liga o promiscuo
+// filtrando so os quadros dele, pra ler o RSSI em tempo real.
+void lzIniciarCaca() {
+  if (lzSel < 0 || lzSel >= (int)lzLista.size()) return;
+  LzAlvo &a = lzLista[lzSel];
+  memcpy(lzAlvoMac, a.bssid, 6);
+  lzAlvoNome  = a.ssid.length() ? a.ssid : macStr(a.bssid);
+  lzAlvoCanal = a.canal;
+  lzRssiRaw   = a.rssi;
+  lzRssiSuav  = a.rssi;
+  lzVisto     = millis();
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(30);
+  esp_wifi_set_promiscuous(false);
+  wifi_promiscuous_filter_t filt;
+  filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
+  esp_wifi_set_promiscuous_filter(&filt);
+  esp_wifi_set_promiscuous_rx_cb(&lzSniffer);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(lzAlvoCanal, WIFI_SECOND_CHAN_NONE);
+  lzModo = LZ_CACA;
+}
+
+void lzVoltarLista() {
+  esp_wifi_set_promiscuous(false);
+  lzModo = LZ_LISTA;
+  WiFi.mode(WIFI_STA);
+  lzIniciarScan();
+}
+
+void lzEnter() {
+  if (lzModo == LZ_LISTA) lzIniciarCaca();
+}
+
+void lzSair() {
+  esp_wifi_set_promiscuous(false);
+  WiFi.disconnect(true);
+  delay(20);
+  WiFi.mode(WIFI_STA);
+}
+
+void lzTeclado(char c) {
+  if (lzModo == LZ_LISTA) {
+    if (c == ';') { if (lzSel > 0) lzSel--; }
+    else if (c == '.') { if (lzSel < (int)lzLista.size() - 1) lzSel++; }
+    else if (c == 'r' || c == 'R') lzIniciarScan();
+  }
+}
+
+// transforma o RSSI (-90 dBm longe ... -35 dBm colado) numa escala 0..100
+static int lzProx(int rssi) {
+  int r = constrain(rssi, -90, -35);
+  return map(r, -90, -35, 0, 100);
+}
+
+void lzLoop() {
+  if (lzModo == LZ_LISTA) {
+    lzColetar();
+    if (!lzEscaneando && millis() - lzUltScan > 6000) lzIniciarScan();
+  } else {
+    // se faz mais de 3s que nao ouvimos o alvo, trata como "sem sinal"
+    int alvo = (millis() - lzVisto < 3000) ? lzRssiRaw : -100;
+    lzRssiSuav = (lzRssiSuav * 3 + alvo) / 4.0f;   // media movel: barra estavel
+    int prox = lzProx((int)lzRssiSuav);
+    // bip Geiger: perto = intervalo curto = bipes rapidos; longe = lentos
+    if (prox > 2) {
+      uint32_t intervalo = map(prox, 0, 100, 1100, 90);
+      if (millis() - lzBeep > intervalo) {
+        lzBeep = millis();
+        M5Cardputer.Speaker.tone(1400 + prox * 12, 35);
+      }
+    }
+  }
+}
+
+void lzDesenhar() {
+  cv.fillSprite(TFT_BLACK);
+  cv.fillRect(0, 0, 240, 16, 0x1082);
+  cv.setFont(&fonts::Font2);
+  cv.setTextColor(0x07E0);
+  cv.setTextDatum(top_left);
+  cv.drawString("Localizador", 4, 0);
+  desenharBateria();
+  mostrarRot();
+
+  if (lzModo == LZ_LISTA) {
+    cv.setTextDatum(top_right);
+    cv.setTextColor(lzEscaneando ? TFT_ORANGE : TFT_LIGHTGREY);
+    cv.drawString(lzEscaneando ? "varrendo..." : (String(lzLista.size()) + " achados"), 196, 0);
+    cv.setTextDatum(top_left);
+
+    if (lzLista.empty()) {
+      cv.setTextColor(TFT_DARKGREY);
+      cv.drawString("procurando dispositivos...", 4, 60);
+    } else {
+      const int VIS = 6, LH = 18;
+      if (lzSel < lzTopo) lzTopo = lzSel;
+      if (lzSel >= lzTopo + VIS) lzTopo = lzSel - VIS + 1;
+      int y = 20;
+      for (int i = lzTopo; i < (int)lzLista.size() && i < lzTopo + VIS; i++) {
+        LzAlvo &a = lzLista[i];
+        bool sel = (i == lzSel);
+        if (sel) cv.fillRect(0, y, 240, LH, 0x2104);
+        // barrinhas de sinal a esquerda
+        int nb = barras(a.rssi);
+        for (int b = 0; b < 4; b++) {
+          int hbar = 3 + b * 3;
+          cv.fillRect(4 + b * 5, y + 15 - hbar, 3, hbar, b < nb ? corSinal(a.rssi) : 0x2965);
+        }
+        String nome = a.ssid.length() ? a.ssid : "(oculta)";
+        cv.setTextColor(sel ? TFT_WHITE : TFT_LIGHTGREY);
+        cv.drawString(cortar(nome, 118), 28, y + 1);
+        cv.setTextColor(corSinal(a.rssi));
+        cv.setTextDatum(top_right);
+        cv.drawString(String(a.rssi), 236, y + 1);
+        cv.setTextDatum(top_left);
+        cv.setTextFont(0);
+        cv.setTextColor(TFT_DARKGREY);
+        cv.drawString(cortar(nsVendor(a.bssid), 70), 150, y + 3);
+        cv.setFont(&fonts::Font2);
+        y += LH;
+      }
+    }
+    cv.setTextFont(0);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("; . escolhe   ENTER caca   r varre   ` sai", 4, 128);
+    cv.setFont(&fonts::Font2);
+  } else {
+    // ---- modo CACA: medidor grande de "temperatura" do sinal ----
+    bool vivo = (millis() - lzVisto < 3000);
+    int prox = lzProx((int)lzRssiSuav);
+
+    cv.setTextColor(TFT_WHITE);
+    cv.drawString(cortar("Alvo: " + lzAlvoNome, 234), 4, 20);
+
+    uint16_t cor = prox > 75 ? TFT_RED : prox > 45 ? TFT_ORANGE : prox > 20 ? TFT_YELLOW : 0x047F;
+
+    // barra grande de proximidade
+    int bx = 10, by = 44, bw = 220, bh = 26;
+    cv.drawRoundRect(bx, by, bw, bh, 4, TFT_DARKGREY);
+    if (vivo) cv.fillRoundRect(bx + 2, by + 2, (bw - 4) * prox / 100, bh - 4, 3, cor);
+
+    // palavra de "temperatura"
+    const char *temp;
+    if (!vivo)          temp = "SEM SINAL";
+    else if (prox > 75) temp = "MUITO QUENTE!";
+    else if (prox > 45) temp = "QUENTE";
+    else if (prox > 20) temp = "MORNO";
+    else                temp = "FRIO";
+    cv.setTextDatum(middle_center);
+    cv.setFont(&fonts::Font4);
+    cv.setTextColor(vivo ? cor : TFT_DARKGREY);
+    cv.drawString(temp, 120, 92);
+    cv.setFont(&fonts::Font2);
+
+    // numero cru do sinal
+    char d[32];
+    snprintf(d, sizeof(d), "%d dBm", vivo ? (int)lzRssiSuav : -100);
+    cv.setTextColor(TFT_LIGHTGREY);
+    cv.setTextDatum(top_center);
+    cv.drawString(d, 120, 108);
+    cv.setTextDatum(top_left);
+
+    cv.setTextFont(0);
+    cv.setTextColor(TFT_DARKGREY);
+    cv.drawString("aproxime: o sinal sobe e o bip acelera    ` volta", 4, 128);
+    cv.setFont(&fonts::Font2);
+  }
+  flushTela();
+}
+
+// =====================================================================
 //  MENU
 // =====================================================================
 
@@ -4956,6 +5205,26 @@ void iconeModem(int cx, int cy, float esc, bool on) {
   }
 }
 
+// icone do Localizador: uma lupa com barrinhas de sinal dentro (buscar sinal)
+void iconeLocaliz(int cx, int cy, float esc, bool on) {
+  uint16_t cor = on ? 0x07E0 : COR_ICONE_FRACO;   // verde
+  int r = (int)(10 * esc);
+  if (r < 4) r = 4;
+  int ox = cx - (int)(3 * esc), oy = cy - (int)(3 * esc);
+  cv.drawCircle(ox, oy, r, cor);
+  cv.drawCircle(ox, oy, r - 1, cor);
+  // cabo da lupa
+  int hx = ox + (int)(r * 0.7f), hy = oy + (int)(r * 0.7f);
+  int ex = cx + (int)(13 * esc), ey = cy + (int)(13 * esc);
+  for (int o = -1; o <= 1; o++) cv.drawLine(hx + o, hy, ex, ey, cor);
+  // barrinhas de sinal dentro da lente
+  int bx = ox - (int)(4 * esc), by = oy + (int)(3 * esc);
+  for (int k = 0; k < 3; k++) {
+    int bh = (int)((3 + k * 2) * esc);
+    cv.fillRect(bx + k * (int)(3 * esc), by - bh, (int)(2 * esc), bh, cor);
+  }
+}
+
 // cor neon da moldura de cada ferramenta (indice = item do menu)
 static const uint16_t corNeon[MENU_N] = {
   0x07E0,  // Radar        - verde
@@ -4976,6 +5245,7 @@ static const uint16_t corNeon[MENU_N] = {
   0xFFFF,  // OTA          - branco
   0x07FF,  // Audio        - ciano
   0xFFE0,  // Modem        - amarelo
+  0x07E0,  // Localizador  - verde
   0xF800,  // Desligar     - vermelho
 };
 
@@ -4992,7 +5262,7 @@ void desenharOctagono(int cx, int cy, int r, uint16_t cor) {
 // nomes curtos p/ caber embaixo de cada icone na grade
 static const char *deskNome[MENU_N] = {
   "Radar","Deauth","E.Twin","Track","Sentin","Chat","Scanner","DNS",
-  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Audio","Modem","Sair"
+  "Term","QR","IA","Logs","Painel","Vigia","Blinda","OTA","Audio","Modem","Localiz","Sair"
 };
 
 #define DESK_COLS 5
@@ -5020,6 +5290,7 @@ void deskIcone(int i, int cx, int cy, float esc, bool on) {
     case 15: iconeOta(cx, cy, esc, on); break;
     case 16: iconeAudio(cx, cy, esc, on); break;
     case 17: iconeModem(cx, cy, esc, on); break;
+    case 18: iconeLocaliz(cx, cy, esc, on); break;
     default: iconeOff(cx, cy, esc, on); break;
   }
 }
@@ -5136,6 +5407,7 @@ void abrir(int item) {
   else if (item == 15) { espNowDesligar(); tela = OTAUP; otEntrar(); }
   else if (item == 16) { espNowLigar(); tela = DAUDIO; daEntrar(); }
   else if (item == 17) { espNowDesligar(); tela = MODEM; moEntrar(); }
+  else if (item == 18) { espNowDesligar(); tela = LOCAL; lzEntrar(); }
   else { espNowDesligar(); offSel = 0; tela = SHUTD; offDesenhar(); }
 }
 
@@ -5155,6 +5427,7 @@ void voltarMenu() {
   else if (tela == OTAUP) otSair();
   else if (tela == DAUDIO) daSair();
   else if (tela == MODEM) moSair();
+  else if (tela == LOCAL) lzSair();
   tela = MENU;
   espNowLigar();   // de volta ao menu, religa a escuta do ESP-NOW
 }
@@ -5204,6 +5477,7 @@ void tratarTeclado() {
     else if (tela == IA) iaPerguntar();
     else if (tela == VIGIA) vgToggle();
     else if (tela == MODEM) moEnviarAtual();
+    else if (tela == LOCAL) lzEnter();
     else if (tela == SHUTD) { if (offSel == 1) reiniciarSistema(); else desligarAgora(); }
     return;
   }
@@ -5220,6 +5494,11 @@ void tratarTeclado() {
       else if (c == '[') { MO_LIMIAR *= 0.75f; if (MO_LIMIAR < 1.0e6f) MO_LIMIAR = 1.0e6f; }  // desce a barra (+ sensivel)
       else if (c == ']') { MO_LIMIAR *= 1.33f; }                                               // sobe a barra (- sensivel)
       else moChar(c);
+      continue;
+    }
+    if (tela == LOCAL) {
+      if (c == '`') { if (lzModo == LZ_CACA) lzVoltarLista(); else voltarMenu(); }
+      else lzTeclado(c);
       continue;
     }
     if (tela == DNSR) {
@@ -5501,6 +5780,7 @@ void loop() {
   else if (tela == OTAUP) otLoop();
   else if (tela == DAUDIO) daLoop();
   else if (tela == MODEM) moLoop();
+  else if (tela == LOCAL) lzLoop();
 
   // ESP-NOW escuta por baixo (menu e chat); mensagem nova acorda e abre o chat
   if (chIniciado) {
@@ -5538,6 +5818,7 @@ void loop() {
     else if (tela == BLINDA) blDesenhar();
     else if (tela == DAUDIO) daDesenhar();
     else if (tela == MODEM) moDesenhar();
+    else if (tela == LOCAL) lzDesenhar();
     else if (tela == SHUTD) offDesenhar();
     else otDesenhar();
   }
