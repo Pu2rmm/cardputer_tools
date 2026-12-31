@@ -4672,29 +4672,39 @@ void moDesenhar() {
 // =====================================================================
 //  LOCALIZADOR DE SINAL  (caca-cameras / bugs via forca de sinal)
 // =====================================================================
-// Varre os dispositivos WiFi em volta e, ao escolher um alvo, vira um
-// "medidor de temperatura": quanto mais perto da fonte (camera, bug,
-// roteador), mais forte o RSSI e mais rapido o bip (estilo contador
-// Geiger). Tudo passivo - so escuta os quadros, nunca transmite ataque.
+// Varre os dispositivos WiFi E Bluetooth em volta. Ao escolher um alvo,
+// vira um "medidor de temperatura": quanto mais perto da fonte (camera,
+// bug, AirTag, roteador), mais forte o RSSI e mais rapido o bip (estilo
+// contador Geiger). Tudo passivo - so escuta, nunca transmite ataque.
+// WiFi e BLE nao ligam juntos (o BLE precisa que o WiFi desligue p/ ter
+// RAM), entao a varredura e feita em 2 fases: primeiro WiFi, depois BLE.
 enum LzModo { LZ_LISTA, LZ_CACA };
-struct LzAlvo { String ssid; uint8_t bssid[6]; int rssi; uint8_t canal; };
+enum LzFase { LZ_F_IDLE, LZ_F_WIFI, LZ_F_BLE };
+struct LzAlvo { String nome; uint8_t mac[6]; int rssi; uint8_t canal; bool ble; };
 static std::vector<LzAlvo> lzLista;
 static int        lzSel = 0, lzTopo = 0;
-static bool       lzEscaneando = false;
-static uint32_t   lzUltScan = 0;
+static LzFase     lzFase = LZ_F_IDLE;
+static uint32_t   lzBleAte = 0;
+static const uint32_t LZ_BLE_MS = 4000;   // janela de escuta BLE por varredura
 static LzModo     lzModo = LZ_LISTA;
 static uint8_t    lzAlvoMac[6];
 static String     lzAlvoNome = "";
 static uint8_t    lzAlvoCanal = 1;
-static volatile int      lzRssiRaw = -100;   // atualizado pelo sniffer
+static bool       lzAlvoBle = false;
+static volatile int      lzRssiRaw = -100;   // atualizado pelos sniffers
 static volatile uint32_t lzVisto   = 0;      // hora em que vimos o alvo
 static float      lzRssiSuav = -100;         // suavizado p/ a barra nao tremer
 static uint32_t   lzBeep = 0;
 
-// callback do modo promiscuo: ve TODOS os quadros do ar. Se o transmissor
-// (endereco addr2, no offset 10 do quadro) for o nosso alvo, anota o RSSI
-// e a hora. Os beacons do AP saem ~10x por segundo, entao o sinal atualiza
-// rapidinho enquanto voce anda.
+// ---- captura BLE (ring buffer, igual ao Anti-Tracker) ----
+struct LzBleSight { uint8_t addr[6]; int rssi; char nome[20]; };
+static const int LZ_BRING = 40;
+static volatile LzBleSight lzBring[LZ_BRING];
+static volatile uint16_t lzBHead = 0, lzBTail = 0;
+static NimBLEScan *lzScan = nullptr;
+
+// callback do modo promiscuo do WiFi: se o transmissor (addr2, offset 10)
+// for o alvo, anota RSSI e hora. Os beacons saem ~10x/s -> atualiza rapido.
 static void lzSniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
   auto *pkt = (wifi_promiscuous_pkt_t *)buf;
   const uint8_t *pl = pkt->payload;
@@ -4704,76 +4714,170 @@ static void lzSniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
   }
 }
 
-void lzIniciarScan() {
-  if (lzEscaneando) return;
-  WiFi.scanDelete();
-  WiFi.scanNetworks(true, true);   // assincrono, incluindo redes ocultas
-  lzEscaneando = true;
+// callback do BLE: na CACA atualiza so o alvo; na LISTA joga todo mundo no ring.
+class LzBtCB : public NimBLEAdvertisedDeviceCallbacks {
+  void onResult(NimBLEAdvertisedDevice *dev) override {
+    uint8_t a[6];
+    memcpy(a, dev->getAddress().getNative(), 6);
+    int rssi = dev->getRSSI();
+    if (lzModo == LZ_CACA) {
+      if (lzAlvoBle && memcmp(a, (const void *)lzAlvoMac, 6) == 0) {
+        lzRssiRaw = rssi;
+        lzVisto   = millis();
+      }
+      return;
+    }
+    uint16_t h = lzBHead, nx = (h + 1) % LZ_BRING;
+    if (nx == lzBTail) return;                 // ring cheio
+    LzBleSight &s = (LzBleSight &)lzBring[h];
+    memcpy(s.addr, a, 6);
+    s.rssi = rssi;
+    String nm = dev->getName().c_str();        // passivo pode nao ter nome
+    if (nm.length() == 0) nm = macBLE(a);
+    strncpy(s.nome, nm.c_str(), 19);
+    s.nome[19] = 0;
+    lzBHead = nx;
+  }
+};
+static LzBtCB lzBtCb;
+
+void lzIniciarBle() {
+  WiFi.mode(WIFI_OFF);                 // libera RAM para o Bluetooth
+  delay(60);
+  NimBLEDevice::init("");
+  lzScan = NimBLEDevice::getScan();
+  lzScan->setAdvertisedDeviceCallbacks(&lzBtCb, true);
+  lzScan->setActiveScan(false);       // passivo: so escuta (coerente com o projeto)
+  lzScan->setInterval(160);
+  lzScan->setWindow(100);
+  lzScan->start(0, nullptr, false);   // continuo
+  lzBTail = lzBHead;
 }
 
-// pega o resultado do scan (quando pronto) e ordena por sinal: o mais
-// forte (mais perto) fica no topo da lista.
-void lzColetar() {
-  if (!lzEscaneando) return;
-  int n = WiFi.scanComplete();
-  if (n == WIFI_SCAN_RUNNING) return;
-  lzEscaneando = false;
-  lzUltScan = millis();
-  if (n < 0) return;
-  lzLista.clear();
-  for (int i = 0; i < n; i++) {
-    LzAlvo a;
-    a.ssid  = WiFi.SSID(i);
-    a.rssi  = WiFi.RSSI(i);
-    a.canal = WiFi.channel(i);
-    memcpy(a.bssid, WiFi.BSSID(i), 6);
-    lzLista.push_back(a);
-  }
+void lzPararBle() {
+  if (!lzScan) return;
+  lzScan->stop();
+  NimBLEDevice::deinit(true);
+  lzScan = nullptr;
+  delay(60);
+}
+
+// comeca uma varredura nova: fase 1 = WiFi (assincrono). A fase BLE entra
+// sozinha quando o scan WiFi termina (ver lzColetar).
+void lzIniciarScan() {
+  lzPararBle();
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
   WiFi.scanDelete();
-  std::sort(lzLista.begin(), lzLista.end(),
-            [](const LzAlvo &a, const LzAlvo &b) { return a.rssi > b.rssi; });
-  if (lzSel >= (int)lzLista.size()) lzSel = max(0, (int)lzLista.size() - 1);
+  WiFi.scanNetworks(true, true);      // assincrono, incluindo ocultas
+  lzLista.clear();
+  lzFase = LZ_F_WIFI;
+}
+
+// toca a maquina de estados da varredura (WiFi -> BLE -> pronto).
+void lzColetar() {
+  if (lzFase == LZ_F_WIFI) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return;
+    if (n > 0) {
+      for (int i = 0; i < n; i++) {
+        LzAlvo a;
+        a.nome  = WiFi.SSID(i).length() ? WiFi.SSID(i) : "(oculta)";
+        a.rssi  = WiFi.RSSI(i);
+        a.canal = WiFi.channel(i);
+        a.ble   = false;
+        memcpy(a.mac, WiFi.BSSID(i), 6);
+        lzLista.push_back(a);
+      }
+    }
+    WiFi.scanDelete();
+    lzIniciarBle();                    // fase 2: escuta BLE por LZ_BLE_MS
+    lzBleAte = millis() + LZ_BLE_MS;
+    lzFase = LZ_F_BLE;
+  }
+  else if (lzFase == LZ_F_BLE) {
+    // drena o ring do BLE pra lista (dedup por endereco)
+    while (lzBTail != lzBHead) {
+      LzBleSight &s = (LzBleSight &)lzBring[lzBTail];
+      lzBTail = (lzBTail + 1) % LZ_BRING;
+      bool achou = false;
+      for (auto &x : lzLista)
+        if (x.ble && memcmp(x.mac, s.addr, 6) == 0) { x.rssi = s.rssi; achou = true; break; }
+      if (!achou) {
+        LzAlvo a;
+        a.nome = String(s.nome);
+        a.rssi = s.rssi;
+        a.canal = 0;
+        a.ble = true;
+        memcpy(a.mac, s.addr, 6);
+        lzLista.push_back(a);
+      }
+    }
+    if ((int32_t)(millis() - lzBleAte) >= 0) {
+      lzPararBle();
+      WiFi.mode(WIFI_STA);
+      WiFi.disconnect();
+      std::sort(lzLista.begin(), lzLista.end(),
+                [](const LzAlvo &a, const LzAlvo &b) { return a.rssi > b.rssi; });
+      if (lzSel >= (int)lzLista.size()) lzSel = max(0, (int)lzLista.size() - 1);
+      lzFase = LZ_F_IDLE;
+    }
+  }
+}
+
+// transforma RSSI (-90 dBm longe ... -35 dBm colado) numa escala 0..100
+static int lzProx(int rssi) {
+  int r = constrain(rssi, -90, -35);
+  return map(r, -90, -35, 0, 100);
 }
 
 void lzEntrar() {
   esp_wifi_set_promiscuous(false);
+  lzPararBle();
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
-  M5Cardputer.Speaker.begin();     // garante o alto-falante pro bip Geiger
+  M5Cardputer.Speaker.begin();        // garante o alto-falante pro bip Geiger
   lzLista.clear();
   lzSel = lzTopo = 0;
   lzModo = LZ_LISTA;
   lzIniciarScan();
 }
 
-// entra no modo caca: trava o radio no canal do alvo e liga o promiscuo
-// filtrando so os quadros dele, pra ler o RSSI em tempo real.
+// entra no modo caca no alvo selecionado, usando o radio certo pro tipo dele.
 void lzIniciarCaca() {
   if (lzSel < 0 || lzSel >= (int)lzLista.size()) return;
   LzAlvo &a = lzLista[lzSel];
-  memcpy(lzAlvoMac, a.bssid, 6);
-  lzAlvoNome  = a.ssid.length() ? a.ssid : macStr(a.bssid);
+  memcpy(lzAlvoMac, a.mac, 6);
+  lzAlvoBle   = a.ble;
+  lzAlvoNome  = a.nome.length() ? a.nome : (a.ble ? macBLE(a.mac) : macStr(a.mac));
   lzAlvoCanal = a.canal;
   lzRssiRaw   = a.rssi;
   lzRssiSuav  = a.rssi;
   lzVisto     = millis();
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  delay(30);
-  esp_wifi_set_promiscuous(false);
-  wifi_promiscuous_filter_t filt;
-  filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
-  esp_wifi_set_promiscuous_filter(&filt);
-  esp_wifi_set_promiscuous_rx_cb(&lzSniffer);
-  esp_wifi_set_promiscuous(true);
-  esp_wifi_set_channel(lzAlvoCanal, WIFI_SECOND_CHAN_NONE);
-  lzModo = LZ_CACA;
+  lzModo = LZ_CACA;                    // antes de ligar o scan, p/ o callback rotear certo
+  if (a.ble) {
+    esp_wifi_set_promiscuous(false);
+    lzPararBle();
+    lzIniciarBle();                    // scan BLE continuo; callback persegue o alvo
+  } else {
+    lzPararBle();
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    delay(30);
+    esp_wifi_set_promiscuous(false);
+    wifi_promiscuous_filter_t filt;
+    filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(&lzSniffer);
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(lzAlvoCanal, WIFI_SECOND_CHAN_NONE);
+  }
 }
 
 void lzVoltarLista() {
   esp_wifi_set_promiscuous(false);
+  lzPararBle();
   lzModo = LZ_LISTA;
-  WiFi.mode(WIFI_STA);
   lzIniciarScan();
 }
 
@@ -4783,6 +4887,7 @@ void lzEnter() {
 
 void lzSair() {
   esp_wifi_set_promiscuous(false);
+  lzPararBle();
   WiFi.disconnect(true);
   delay(20);
   WiFi.mode(WIFI_STA);
@@ -4796,22 +4901,14 @@ void lzTeclado(char c) {
   }
 }
 
-// transforma o RSSI (-90 dBm longe ... -35 dBm colado) numa escala 0..100
-static int lzProx(int rssi) {
-  int r = constrain(rssi, -90, -35);
-  return map(r, -90, -35, 0, 100);
-}
-
 void lzLoop() {
   if (lzModo == LZ_LISTA) {
     lzColetar();
-    if (!lzEscaneando && millis() - lzUltScan > 6000) lzIniciarScan();
   } else {
-    // se faz mais de 3s que nao ouvimos o alvo, trata como "sem sinal"
+    // se faz +3s que nao ouvimos o alvo, trata como "sem sinal"
     int alvo = (millis() - lzVisto < 3000) ? lzRssiRaw : -100;
     lzRssiSuav = (lzRssiSuav * 3 + alvo) / 4.0f;   // media movel: barra estavel
     int prox = lzProx((int)lzRssiSuav);
-    // bip Geiger: perto = intervalo curto = bipes rapidos; longe = lentos
     if (prox > 2) {
       uint32_t intervalo = map(prox, 0, 100, 1100, 90);
       if (millis() - lzBeep > intervalo) {
@@ -4834,13 +4931,15 @@ void lzDesenhar() {
 
   if (lzModo == LZ_LISTA) {
     cv.setTextDatum(top_right);
-    cv.setTextColor(lzEscaneando ? TFT_ORANGE : TFT_LIGHTGREY);
-    cv.drawString(lzEscaneando ? "varrendo..." : (String(lzLista.size()) + " achados"), 196, 0);
+    cv.setTextColor(lzFase != LZ_F_IDLE ? TFT_ORANGE : TFT_LIGHTGREY);
+    if (lzFase == LZ_F_WIFI)      cv.drawString("WiFi...", 196, 0);
+    else if (lzFase == LZ_F_BLE)  cv.drawString("BLE...", 196, 0);
+    else                          cv.drawString(String(lzLista.size()) + " achados", 196, 0);
     cv.setTextDatum(top_left);
 
     if (lzLista.empty()) {
       cv.setTextColor(TFT_DARKGREY);
-      cv.drawString("procurando dispositivos...", 4, 60);
+      cv.drawString(lzFase != LZ_F_IDLE ? "varrendo WiFi e BLE..." : "nada achado - aperte r", 4, 60);
     } else {
       const int VIS = 6, LH = 18;
       if (lzSel < lzTopo) lzTopo = lzSel;
@@ -4850,22 +4949,21 @@ void lzDesenhar() {
         LzAlvo &a = lzLista[i];
         bool sel = (i == lzSel);
         if (sel) cv.fillRect(0, y, 240, LH, 0x2104);
-        // barrinhas de sinal a esquerda
-        int nb = barras(a.rssi);
-        for (int b = 0; b < 4; b++) {
-          int hbar = 3 + b * 3;
-          cv.fillRect(4 + b * 5, y + 15 - hbar, 3, hbar, b < nb ? corSinal(a.rssi) : 0x2965);
-        }
-        String nome = a.ssid.length() ? a.ssid : "(oculta)";
+        // etiqueta de tipo: W (ciano) ou B (azul)
+        cv.setTextColor(a.ble ? 0x3DFF : 0x07FF);
+        cv.drawString(a.ble ? "B" : "W", 5, y + 1);
+        // nome
         cv.setTextColor(sel ? TFT_WHITE : TFT_LIGHTGREY);
-        cv.drawString(cortar(nome, 118), 28, y + 1);
+        cv.drawString(cortar(a.nome, 118), 20, y + 1);
+        // rssi a direita, colorido pela forca
         cv.setTextColor(corSinal(a.rssi));
         cv.setTextDatum(top_right);
         cv.drawString(String(a.rssi), 236, y + 1);
         cv.setTextDatum(top_left);
+        // coluna menor: fabricante (WiFi) ou "BLE"
         cv.setTextFont(0);
         cv.setTextColor(TFT_DARKGREY);
-        cv.drawString(cortar(nsVendor(a.bssid), 70), 150, y + 3);
+        cv.drawString(a.ble ? "BLE" : cortar(nsVendor(a.mac), 64), 146, y + 3);
         cv.setFont(&fonts::Font2);
         y += LH;
       }
@@ -4875,21 +4973,19 @@ void lzDesenhar() {
     cv.drawString("; . escolhe   ENTER caca   r varre   ` sai", 4, 128);
     cv.setFont(&fonts::Font2);
   } else {
-    // ---- modo CACA: medidor grande de "temperatura" do sinal ----
+    // ---- modo CACA: medidor grande de "temperatura" ----
     bool vivo = (millis() - lzVisto < 3000);
     int prox = lzProx((int)lzRssiSuav);
 
     cv.setTextColor(TFT_WHITE);
-    cv.drawString(cortar("Alvo: " + lzAlvoNome, 234), 4, 20);
+    cv.drawString(cortar(String(lzAlvoBle ? "[BLE] " : "[WiFi] ") + lzAlvoNome, 234), 4, 20);
 
     uint16_t cor = prox > 75 ? TFT_RED : prox > 45 ? TFT_ORANGE : prox > 20 ? TFT_YELLOW : 0x047F;
 
-    // barra grande de proximidade
     int bx = 10, by = 44, bw = 220, bh = 26;
     cv.drawRoundRect(bx, by, bw, bh, 4, TFT_DARKGREY);
     if (vivo) cv.fillRoundRect(bx + 2, by + 2, (bw - 4) * prox / 100, bh - 4, 3, cor);
 
-    // palavra de "temperatura"
     const char *temp;
     if (!vivo)          temp = "SEM SINAL";
     else if (prox > 75) temp = "MUITO QUENTE!";
@@ -4902,7 +4998,6 @@ void lzDesenhar() {
     cv.drawString(temp, 120, 92);
     cv.setFont(&fonts::Font2);
 
-    // numero cru do sinal
     char d[32];
     snprintf(d, sizeof(d), "%d dBm", vivo ? (int)lzRssiSuav : -100);
     cv.setTextColor(TFT_LIGHTGREY);

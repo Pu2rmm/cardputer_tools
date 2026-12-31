@@ -39,7 +39,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 - **Sentinelas coordenados** — dois cards na mesma rede se avisam por ESP-NOW quando um detecta algo (faixa roxa no card parceiro).
 - **Painel Web (PWA)** — controle pelo navegador do celular, com atalho na tela inicial e nome `.local`.
 - **Detector de Áudio** — mede o som pelo microfone embutido (VU + gráfico) e avisa em estouros; com **dois cards**, eles comparam por ESP-NOW qual ouviu mais forte e apontam **de que lado veio o som**.
-- **Localizador de Sinal** — varre os dispositivos WiFi em volta e, ao escolher um alvo, vira um "medidor de temperatura" pela força do sinal (RSSI) com **bip estilo contador Geiger** que acelera ao se aproximar — ajuda a **achar fisicamente** câmeras, bugs ou roteadores escondidos.
+- **Localizador de Sinal** — varre os dispositivos **WiFi e Bluetooth** em volta e, ao escolher um alvo, vira um "medidor de temperatura" pela força do sinal (RSSI) com **bip estilo contador Geiger** que acelera ao se aproximar — ajuda a **achar fisicamente** câmeras, bugs, AirTags ou roteadores escondidos.
 - **Verificador de Blindagem e Vigia de Alvos** — mede a resistência das redes a deauth e observa alvos escolhidos.
 - **Descanso de tela** com relógio de ponteiros + abertura animada.
 - Roda no **Cardputer v1.1** e no **Cardputer ADV** (com a tela externa 320×240 do kit).
@@ -64,7 +64,7 @@ reunidas num menu em carrossel com visual estilo HUD. Feito em C++ / PlatformIO.
 | 🎯 | **Vigia de Alvos** | Lista de observação: marque redes/BSSIDs e seja avisado quando um "alvo" aparecer no ar. |
 | 🔒 | **Verificador de Blindagem** | Classifica as redes ao redor pela resistência a deauth (WPA3 = blindada, WPA2 = vulnerável, aberta = fraca) e aponta a sua. |
 | 🎙️ | **Detector de Áudio** | Mede o nível do som pelo microfone embutido (barra VU, pico e gráfico), bipa e registra os estouros no Log. Com **dois cards**, eles trocam por ESP-NOW a intensidade ouvida e apontam qual está **mais perto** da origem do som. |
-| 📶 | **Localizador de Sinal** | Varre os dispositivos WiFi e os ordena por força de sinal (com fabricante pelo OUI). Ao escolher um alvo, trava no canal dele em modo promíscuo e mostra um medidor de "temperatura" (FRIO → MUITO QUENTE) com **bip estilo Geiger** que acelera ao se aproximar — para **achar fisicamente** câmeras/bugs/roteadores escondidos. |
+| 📶 | **Localizador de Sinal** | Varre os dispositivos **WiFi e Bluetooth** (em duas fases, pois os rádios não ligam juntos) e os ordena por força de sinal — WiFi com fabricante pelo OUI, BLE com nome/MAC. Ao escolher um alvo, usa o rádio certo (WiFi em modo promíscuo travado no canal, ou scan BLE contínuo) e mostra um medidor de "temperatura" (FRIO → MUITO QUENTE) com **bip estilo Geiger** que acelera ao se aproximar — para **achar fisicamente** câmeras, bugs, AirTags ou roteadores escondidos. |
 | ⬇️ | **Atualizar (OTA)** | Grava uma firmware nova pela WiFi, pelo navegador. |
 | 🔌 | **Desligar** | Desliga o aparelho por software (desligamento real ou sono profundo). |
 
